@@ -1729,6 +1729,87 @@ the refusal as its one `ERROR` line with no traceback, and the next
 request must be served. After the extended public key is imported into
 the server's keyring, the key must sign again.
 
+### 30-feat-server-key-expiry-warning.patch
+
+**Status:** LOW - a signing key's coming expiry went unreported until a
+release failed on it
+**Upstream Status:** Local fork (upstream Sigul is unmaintained; see below)
+**Affects:** Server
+
+**Problem:**
+Patch 29 names an expired key when a request fails on it, but nothing
+warned of the expiry in advance, so the first sign of it was a failed
+release (#205).
+
+**Fix:**
+The server checks each GnuPG key in its database at start, then once a
+day, and logs one `WARNING` line for each key that has expired or will
+within the new `[server]` option `key-expiry-warn-days`, default 30:
+
+<!-- markdownlint-disable MD013 -->
+
+```text
+Key NAME (FINGERPRINT) expires on 2026-01-02T00:00:00Z (signing subkey FINGERPRINT); extend its expiry before then
+Key NAME (FINGERPRINT) expired on 2026-01-02T00:00:00Z; it cannot sign until its expiry is extended
+```
+
+<!-- markdownlint-enable MD013 -->
+
+The signing subkey part appears only when a subkey, not the primary
+key, sets the date. When no key is due, one `INFO` line gives the count
+of keys checked, `Key expiry check: N key(s) checked, none expires
+within 30 day(s)`. 0 turns the check off; a value that is not an integer
+from 0 to 3650 stops the server at start, as patch 25's `request-timeout`
+does. The chart sets it from `server.keyExpiryWarnDays`.
+
+A key counts as due by the rule patch 29 uses to refuse it, applied at
+the deadline: its primary key, or every signing subkey whose secret the
+server holds, has expired by then. When both have, the warning gives
+the earlier date, as signing stops then: a certify-only primary key due
+in 20 days with a signing subkey due in 10 is reported for day 10, and
+one whose signing subkey has already expired is reported as expired.
+`gpg_key_signing_expiry` holds that rule, with an optional deadline;
+the request-time refusal passes none and is unchanged.
+`gpg_signing_key_expiry` keeps its behaviour, and the new
+`gpg_signing_key_expiry_by` raises on a key it cannot read rather than
+passing it over. Such a key gets a `WARNING`,
+`Key expiry check cannot read key NAME (FINGERPRINT): ...`, and no
+`INFO` line follows.
+
+The supervising parent starts the check from the loop that beats patch
+19's heartbeat, in a child process of its own, as it forks each request
+child, so gpgme never runs in the parent. It never waits for the check:
+its wait for the request child reaps it, or its next slice does. The
+check child drops to the daemon's user, as a request child does, and
+gets ten minutes before an alarm ends it. Any failure of the check logs
+a `WARNING`, `Key expiry check failed: ...` or `Key expiry check died
+with status N`, and the check runs again a day later.
+
+**Test:** `test/test_server_key_expiry_warning.py` checks the wording of
+both lines with no GnuPG at all, and, over stand-in keys, that the
+primary key or signing subkey that stops signing first sets the date
+(the subkey when due or expired before the primary key, the primary key
+when due first) while no deadline still reports an expired primary key.
+It then makes keys in a GnuPG home set up as the server's, expiring in
+10 days, through a subkey in 10 days, through a subkey in 10 days under
+a primary key due in 20, in a year, and on 2020-01-02 through
+`--faked-system-time`, lists them in a real server database beside a key
+that is not GnuPG's, and runs `check_key_expiry`. The expired key and
+the three 10-day keys, the last for its subkey's date, get their
+`WARNING`; the one-year key and the non-GnuPG key get none; with 5 days
+only the expired key does; with only the one-year key, the `INFO` line
+gives the count. An unreadable keyring and a database that cannot open
+each log a `WARNING` without raising. Last, it runs the supervisor's own
+`_wait_for_child_reaping_orphans` over a forked stand-in for a request
+child, with the interval cut to two seconds: the check runs at start and
+again after the interval, and the wait returns the child's status
+without delay, also when each check warns or the check child is killed;
+with 0 nothing is checked or logged. Without the patch the test fails at
+once, as `check_key_expiry` is missing.
+`test/test_chart_large_file_limits.py` checks that the chart value
+reaches `server.conf` and that it refuses anything but an integer from 0
+to 3650.
+
 ## Applying Patches
 
 The Docker build process automatically applies these patches:

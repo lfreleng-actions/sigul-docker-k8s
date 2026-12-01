@@ -384,6 +384,24 @@ sigul-server.{{ include "sigul.bridge.internalFQDN" . }}
 {{- $text -}}
 {{- end -}}
 
+{{/* As sigul.positiveInteger, but zero is accepted too: a value that
+     must reach server.conf as a plain non-negative decimal integer,
+     for a setting that 0 turns off. Anything else fails the render: a
+     negative number, a fraction, a word, or more than max. */}}
+{{- define "sigul.nonNegativeInteger" -}}
+{{- $text := toString .value -}}
+{{- if kindIs "float64" .value -}}
+{{- $whole := printf "%.0f" .value -}}
+{{- if eq (float64 $whole) .value -}}
+{{- $text = $whole -}}
+{{- end -}}
+{{- end -}}
+{{- if or (gt (len $text) 16) (not (regexMatch "^(0|[1-9][0-9]*)$" $text)) (gt (int64 $text) (int64 .max)) -}}
+{{- fail (printf "%s must be a non-negative integer of at most %d, got %q" .name .max $text) -}}
+{{- end -}}
+{{- $text -}}
+{{- end -}}
+
 {{/* The largest file-backed payload the server accepts, in bytes. */}}
 {{- define "sigul.server.maxFilePayloadSize" -}}
 {{- include "sigul.positiveInteger" (dict "value" .Values.server.maxFilePayloadSize "name" "server.maxFilePayloadSize" "max" 9007199254740991) -}}
@@ -393,6 +411,12 @@ sigul-server.{{ include "sigul.bridge.internalFQDN" . }}
      the largest value signal.alarm() accepts, and the server's own. */}}
 {{- define "sigul.server.requestTimeoutSeconds" -}}
 {{- include "sigul.positiveInteger" (dict "value" .Values.server.requestTimeoutSeconds "name" "server.requestTimeoutSeconds" "max" 2147483647) -}}
+{{- end -}}
+
+{{/* How many days ahead the server warns in its log of a signing key
+     that expires, or 0 for no warning. The maximum is the server's. */}}
+{{- define "sigul.server.keyExpiryWarnDays" -}}
+{{- include "sigul.nonNegativeInteger" (dict "value" .Values.server.keyExpiryWarnDays "name" "server.keyExpiryWarnDays" "max" 3650) -}}
 {{- end -}}
 
 {{/* Restricted-PSS-compliant pod security context (UID/GID 1000). */}}

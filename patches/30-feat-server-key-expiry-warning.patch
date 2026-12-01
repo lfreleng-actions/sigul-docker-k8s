@@ -1,0 +1,369 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+#
+# Warn in the server's log of signing keys that have expired or soon
+# will (#205). Patch 29 refuses a request signed with an expired key,
+# but nothing said so in advance: the first sign of an expiry was a
+# failed release.
+#
+# The server now checks each GnuPG key in its database at start, then
+# once a day. A key that cannot sign, or will not within the [server]
+# key-expiry-warn-days option, default 30, gets one WARNING line naming
+# the key, its fingerprint, the signing (sub)key and the expiry date
+# (UTC, ISO 8601). When no key is due, one INFO line gives the count of
+# keys checked. 0 turns the check off.
+#
+# The supervising parent starts the check from the loop that beats
+# patch 19's heartbeat, in a child process of its own, and never waits
+# for it, so it delays no request. It reads the server's own keyring
+# through patch 29's expiry reading, which gains a deadline: a (sub)key
+# that will have expired by then counts as expired, and of the primary
+# key and the last signing subkey, the one that stops signing first
+# sets the date. A failure of the check, of any kind, logs a WARNING,
+# and the check runs again a day later. See patches/README.md.
+#
+--- a/src/server_common.py
++++ b/src/server_common.py
+@@ -960,20 +960,26 @@
+     return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(timestamp))
+
+
+-def gpg_signing_key_expiry(config, fingerprint):
++def _gpg_expired_by(subkey, deadline):
++    '''Whether subkey has expired, or will have by deadline if given.'''
++    return bool(subkey.expired or (deadline is not None
++                                   and 0 < subkey.expires <= deadline))
++
++
++def gpg_key_signing_expiry(key, deadline=None):
+     '''Return (fingerprint, expiry) of the expired key that blocks signing.
+
+-    Return None if the key can still sign, or fails for another reason: a
+-    missing key, or no signing (sub)key with a secret, is not an expiry,
+-    as extending the key would not let it sign. If the primary key has
+-    expired, return it; otherwise, if every signing subkey with a secret
+-    has expired, return the one that expired last.
++    key is a gpgme key listed with its secrets. Return None if it can
++    still sign, or fails for another reason: no signing (sub)key with a
++    secret is not an expiry, as extending the key would not let it sign.
++    If the primary key has expired, return it; otherwise, if every
++    signing subkey with a secret has expired, return the one that
++    expired last. With deadline, a Unix time, a (sub)key that will have
++    expired by then counts as expired, and when the primary key and the
++    last signing subkey both will have, return the one that expires
++    first: signing stops then.
+
+     '''
+-    try:
+-        key = _gpg_open(config).get_key(fingerprint, True)
+-    except (ourgpg.GPGMEError, KeyError):
+-        return None
+     if key is None or not key.subkeys:
+         return None
+     signing = [subkey for subkey in key.subkeys
+@@ -981,14 +987,47 @@
+     if not signing:
+         return None
+     primary = key.subkeys[0]
+-    if primary.expired:
+-        return (primary.fpr, primary.expires)  # codespell:ignore fpr
+-    if not all(subkey.expired for subkey in signing):
+-        return None
+-    last = max(signing, key=lambda subkey: subkey.expires)
+-    return (last.fpr, last.expires)  # codespell:ignore fpr
++    blocking = []
++    if _gpg_expired_by(primary, deadline):
++        blocking.append(primary)
++    if all(_gpg_expired_by(subkey, deadline) for subkey in signing):
++        blocking.append(max(signing, key=lambda subkey: subkey.expires))
++    if not blocking:
++        return None
++    if deadline is not None:
++        blocking.sort(key=lambda subkey: subkey.expires)
++    first = blocking[0]
++    return (first.fpr, first.expires)  # codespell:ignore fpr
+
+
++def gpg_signing_key_expiry(config, fingerprint):
++    '''Return (fingerprint, expiry) of the expired key that blocks signing.
++
++    Return None if the key can still sign, or fails for another reason:
++    a missing key is not an expiry. See gpg_key_signing_expiry.
++
++    '''
++    try:
++        key = _gpg_open(config).get_key(fingerprint, True)
++    except (ourgpg.GPGMEError, KeyError):
++        return None
++    return gpg_key_signing_expiry(key)
++
++
++def gpg_signing_key_expiry_by(config, fingerprint, deadline):
++    '''Return (fingerprint, expiry) of the key that blocks signing by deadline.
++
++    As gpg_signing_key_expiry, of the key as it will be at deadline, a
++    Unix time. A key that cannot be read is not passed over: GPGMEError
++    or KeyError, raised from the lookup, says why.
++
++    '''
++    key = _gpg_open(config).get_key(fingerprint, True)
++    if key is None:
++        raise KeyError(fingerprint)
++    return gpg_key_signing_expiry(key, deadline)
++
++
+ def gpg_check_signing_key(config, fingerprint):
+     '''Raise GPGKeyExpiredError if the key cannot sign because it expired.'''
+     expiry = gpg_signing_key_expiry(config, fingerprint)
+--- a/src/server.py
++++ b/src/server.py
+@@ -128,6 +128,10 @@
+ CHILD_TIMEOUT_SECS = 60 * 60
+ # The largest bound signal.alarm() accepts.
+ MAX_REQUEST_TIMEOUT_SECS = 2 ** 31 - 1
++# The key-expiry-warn-days option's default and largest value: the key
++# expiry check warns of a key that cannot sign within that many days.
++KEY_EXPIRY_WARN_DAYS = 30
++MAX_KEY_EXPIRY_WARN_DAYS = 3650
+
+ # Infrastructure
+
+@@ -156,6 +160,25 @@
+     return secs
+
+
++def _key_expiry_warn_days(value):
++    '''Return the key-expiry-warn-days option value as a number of days.
++
++    Raise ValueError, which stops the server as it reads its
++    configuration, unless value is a whole number from 0, which turns
++    the key expiry check off, to MAX_KEY_EXPIRY_WARN_DAYS.
++
++    '''
++    try:
++        days = int(value)
++    except ValueError:
++        days = -1
++    if not 0 <= days <= MAX_KEY_EXPIRY_WARN_DAYS:
++        raise ValueError(
++            'key-expiry-warn-days must be a whole number of days from 0 to '
++            '{0:d}, not {1!r}'.format(MAX_KEY_EXPIRY_WARN_DAYS, str(value)))
++    return days
++
++
+ class ServerConfiguration(server_common.GPGConfiguration,
+                           server_common.KeysConfiguration,
+                           server_common.ServerBaseConfiguration):
+@@ -170,6 +193,7 @@
+                          'server-cert-nickname': 'sigul-server-cert',
+                          'signing-timeout': 60,
+                          'request-timeout': CHILD_TIMEOUT_SECS,
++                         'key-expiry-warn-days': KEY_EXPIRY_WARN_DAYS,
+                          'lenient-username-check': 'no',
+                          'proxy-usernames': ''})
+
+@@ -193,6 +217,8 @@
+         self.signing_timeout = parser.getint('server', 'signing-timeout')
+         self.request_timeout = _request_timeout_secs(
+             parser.get('server', 'request-timeout'))
++        self.key_expiry_warn_days = _key_expiry_warn_days(
++            parser.get('server', 'key-expiry-warn-days'))
+         self.lenient_username_check = parser.getboolean(
+             'server', 'lenient-username-check')
+         self.proxy_usernames = [
+@@ -3263,12 +3289,169 @@
+     deadline = time.monotonic() + seconds
+     while True:
+         _beat()
++        _check_key_expiry_when_due()
+         remaining = deadline - time.monotonic()
+         if remaining <= 0:
+             return
+         time.sleep(min(remaining, _HEARTBEAT_SLICE_SECONDS))
+
+
++# The key expiry check. It logs a WARNING for each GnuPG key that cannot
++# sign, or will not within key-expiry-warn-days, and runs at start and
++# then every KEY_EXPIRY_CHECK_INTERVAL_SECONDS while the server runs.
++#
++# The supervising parent starts it from the loop that beats the
++# heartbeat, between slices, in a child of its own, as it does each
++# request: no thread, for the reason the heartbeat has none, and nothing
++# of gpgme in the parent. The parent never waits for it, so it delays
++# no request. A check that fails, in any way, logs a WARNING and runs
++# again at the next interval; one still running after
++# KEY_EXPIRY_CHECK_TIMEOUT_SECONDS is killed, so a hung gpg cannot stop
++# the checks that follow.
++KEY_EXPIRY_CHECK_INTERVAL_SECONDS = 24 * 60 * 60
++KEY_EXPIRY_CHECK_TIMEOUT_SECONDS = 10 * 60
++_key_expiry_config = None
++_key_expiry_due = None
++_key_expiry_pid = None
++
++
++def key_expiry_warning(key_name, fingerprint, expiry, now):
++    '''Return the WARNING line for key_name, which cannot sign, or soon not.
++
++    expiry is the (fingerprint, expiry) of the (sub)key that blocks
++    signing, as server_common.gpg_signing_key_expiry_by returns it.
++
++    '''
++    (expired_fingerprint, expires) = expiry
++    when = server_common.gpg_format_time(expires)
++    if expired_fingerprint != fingerprint:
++        when += ' (signing subkey {0!s})'.format(expired_fingerprint)
++    if expires <= now:
++        return ('Key {0!s} ({1!s}) expired on {2!s}; it cannot sign until '
++                'its expiry is extended'.format(key_name, fingerprint, when))
++    return ('Key {0!s} ({1!s}) expires on {2!s}; extend its expiry before '
++            'then'.format(key_name, fingerprint, when))
++
++
++def check_key_expiry(config, now=None):
++    '''Log a WARNING for each GnuPG key that cannot sign, or soon will not.
++
++    A key whose signing (sub)key has expired, or expires within
++    config.key_expiry_warn_days of now, gets one WARNING line, and so
++    does a key whose expiry cannot be read. When no key is due and each
++    could be read, one INFO line gives the count of keys checked.
++
++    '''
++    if now is None:
++        now = time.time()
++    days = config.key_expiry_warn_days
++    deadline = now + days * 24 * 60 * 60
++    db = server_common.db_open(config)
++    try:
++        keys = sorted((key.name, key.fingerprint) for key in
++                      db.query(Key).filter_by(keytype=KeyTypeEnum.gnupg))
++    finally:
++        db.close()
++    unread = 0
++    due = 0
++    for (name, fingerprint) in keys:
++        try:
++            expiry = server_common.gpg_signing_key_expiry_by(
++                config, fingerprint, deadline)
++        except Exception as e:
++            unread += 1
++            logging.warning('Key expiry check cannot read key %s (%s): %s',
++                            name, fingerprint, e)
++            continue
++        if expiry is not None:
++            due += 1
++            logging.warning('%s', key_expiry_warning(name, fingerprint,
++                                                     expiry, now))
++    if not due and not unread:
++        logging.info('Key expiry check: %d key(s) checked, none expires '
++                     'within %d day(s)', len(keys), days)
++
++
++def _run_key_expiry_check(config):
++    '''Run the key expiry check, in a child process; return its exit code.
++
++    Any failure is logged as a WARNING here, not left to the parent.
++
++    '''
++    signal.signal(signal.SIGALRM, signal.SIG_DFL)
++    signal.alarm(KEY_EXPIRY_CHECK_TIMEOUT_SECONDS)
++    try:
++        utils.set_regid(config)
++        utils.set_reuid(config)
++        utils.update_HOME_for_uid(config)
++        check_key_expiry(config)
++    except Exception as e:
++        logging.warning('Key expiry check failed: %s; it runs again in %d s',
++                        e, KEY_EXPIRY_CHECK_INTERVAL_SECONDS)
++    return 0
++
++
++def _key_expiry_check_ended(status):
++    '''Note that the key expiry check child has exited with status.'''
++    global _key_expiry_pid
++    _key_expiry_pid = None
++    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
++        logging.warning('Key expiry check died with status %d; it runs '
++                        'again in %d s', status,
++                        KEY_EXPIRY_CHECK_INTERVAL_SECONDS)
++
++
++def _start_key_expiry_checks(config):
++    '''Have the parent's loop check key expiry, unless config turns it off.
++
++    The first check starts with the loop's next slice.
++
++    '''
++    global _key_expiry_config, _key_expiry_due
++    _key_expiry_config = config if config.key_expiry_warn_days > 0 else None
++    _key_expiry_due = None
++
++
++def _check_key_expiry_when_due():
++    '''Start the key expiry check in a child of its own, if it is due.
++
++    Never waits for the check: the parent's wait for its request child
++    reaps it, or the next call does.
++
++    '''
++    global _key_expiry_due, _key_expiry_pid
++    if _key_expiry_config is None:
++        return
++    if _key_expiry_pid is not None:
++        try:
++            (pid, status) = os.waitpid(_key_expiry_pid, os.WNOHANG)
++        except ChildProcessError:
++            (pid, status) = (_key_expiry_pid, 0)
++        if pid == 0:
++            return
++        _key_expiry_check_ended(status)
++    now = time.monotonic()
++    if _key_expiry_due is not None and now < _key_expiry_due:
++        return
++    _key_expiry_due = now + KEY_EXPIRY_CHECK_INTERVAL_SECONDS
++    try:
++        pid = os.fork()
++    except OSError as e:
++        logging.warning('Cannot start the key expiry check: %s; it runs '
++                        'again in %d s', e, KEY_EXPIRY_CHECK_INTERVAL_SECONDS)
++        return
++    if pid == 0:
++        status = 1
++        try:
++            status = _run_key_expiry_check(_key_expiry_config)
++        finally:
++            try:
++                logging.shutdown()
++            finally:
++                os._exit(status)
++    _key_expiry_pid = pid
++
++
+ def _wait_for_child_reaping_orphans(child_pid):
+     '''Wait for child_pid to exit and return its wait status.
+
+@@ -3308,6 +3491,7 @@
+             (pid, status) = os.waitpid(-1, os.WNOHANG)
+             if pid == 0:
+                 _beat(child_pid)
++                _check_key_expiry_when_due()
+                 if wake is not None:
+                     wake.poll(_HEARTBEAT_SLICE_SECONDS * 1000)
+                 else:
+@@ -3315,6 +3499,9 @@
+                 continue
+             if pid == child_pid:
+                 return status
++            if pid == _key_expiry_pid:
++                _key_expiry_check_ended(status)
++                continue
+             logging.debug('Reaped orphaned process %d (status %d)', pid,
+                           status)
+     finally:
+@@ -3351,6 +3538,7 @@
+     except OSError:
+         pass
+     _beat()
++    _start_key_expiry_checks(config)
+     try:
+         try:
+             fast_reconnections_done = 0

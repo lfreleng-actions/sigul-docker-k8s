@@ -15,6 +15,11 @@
 #   - server.conf.template takes both from nss-init.sh, whose
 #     fallbacks are the chart's defaults
 #
+# And the same for server.keyExpiryWarnDays (#205), which defaults to
+# 30, accepts 0 to turn the server's key expiry warning off, and fails
+# the render on a negative number, a fraction, a word or more than
+# 3650.
+#
 # Needs helm and PyYAML on the host:
 #   python3 test/test_chart_large_file_limits.py
 
@@ -55,6 +60,16 @@ REFUSED = {
     "a word": "large",
 }
 TOO_LARGE = {PAYLOAD: "9007199254740992", TIMEOUT: "2147483648"}
+
+WARN_DAYS = "server.keyExpiryWarnDays"
+WARN_DAYS_ENV = "KEY_EXPIRY_WARN_DAYS"
+WARN_DAYS_ACCEPTED = ("0", "7", "3650")
+WARN_DAYS_REFUSED = {
+    "a negative number": "-1",
+    "a fraction": "1.5",
+    "a word": "soon",
+    "3651, above the maximum": "3651",
+}
 
 
 def check(label: str, ok: bool, detail: str) -> None:
@@ -110,6 +125,14 @@ def limits(docs: list[dict[str, Any]]) -> dict[str, Any]:
     pod = find(docs, "StatefulSet", "-server")["spec"]["template"]["spec"]
     init = next(c for c in pod["initContainers"] if c["name"] == "nss-init")
     return {e["name"]: e.get("value") for e in init["env"] if e["name"] in DEFAULTS}
+
+
+def nss_init_env(docs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The environment of the server's nss-init container, which writes
+    server.conf. Values as the manifest holds them."""
+    pod = find(docs, "StatefulSet", "-server")["spec"]["template"]["spec"]
+    init = next(c for c in pod["initContainers"] if c["name"] == "nss-init")
+    return {e["name"]: e.get("value") for e in init["env"]}
 
 
 def test_defaults() -> None:
@@ -197,6 +220,63 @@ def test_server_conf_takes_both() -> None:
         )
 
 
+def test_key_expiry_warn_days() -> None:
+    got = nss_init_env(documents(helm())).get(WARN_DAYS_ENV)
+    check(f"{WARN_DAYS} defaults to 30", got == "30", f"{got!r}")
+    with tempfile.TemporaryDirectory() as directory:
+
+        def values_file(value: str) -> list[str]:
+            with tempfile.NamedTemporaryFile(
+                "w", dir=directory, prefix="values-", suffix=".yaml", delete=False
+            ) as file:
+                _ = file.write(f"server:\n  keyExpiryWarnDays: {value}\n")
+            return ["-f", file.name]
+
+        for value in WARN_DAYS_ACCEPTED:
+            routes = {
+                "--set": ["--set", f"{WARN_DAYS}={value}"],
+                "a values file": values_file(value),
+                "a values file, quoted": values_file(f'"{value}"'),
+                "--set-string": ["--set-string", f"{WARN_DAYS}={value}"],
+            }
+            for route, args in routes.items():
+                got = nss_init_env(documents(helm(*args))).get(WARN_DAYS_ENV)
+                check(
+                    f"{WARN_DAYS} {value} through {route} is plain digits",
+                    got == value,
+                    f"{got!r}",
+                )
+        for label, bad in WARN_DAYS_REFUSED.items():
+            for route, args in {
+                "--set": ["--set", f"{WARN_DAYS}={bad}"],
+                "a values file": values_file(bad),
+            }.items():
+                done = helm(*args)
+                check(
+                    f"{label} for {WARN_DAYS}, {route}, fails the render",
+                    done.returncode != 0
+                    and f"{WARN_DAYS} must be a non-negative integer" in done.stderr,
+                    done.stderr.strip().splitlines()[0][-150:]
+                    if done.stderr
+                    else "rendered",
+                )
+    docs = documents(helm())
+    template = find(docs, "ConfigMap", "-conf-templates")["data"][
+        "server.conf.template"
+    ]
+    script = find(docs, "ConfigMap", "-scripts")["data"]["nss-init.sh"]
+    check(
+        f"server.conf.template takes {WARN_DAYS} from nss-init.sh",
+        "key-expiry-warn-days: ${KEY_EXPIRY_WARN_DAYS}" in template.splitlines(),
+        f"{[line for line in template.splitlines() if 'expiry' in line]}",
+    )
+    check(
+        f"nss-init.sh substitutes {WARN_DAYS_ENV}, falling back to 30",
+        f"s|\\${{{WARN_DAYS_ENV}}}|${{{WARN_DAYS_ENV}:-30}}|g" in script,
+        f"{[line.strip() for line in script.splitlines() if WARN_DAYS_ENV in line]}",
+    )
+
+
 def main() -> int:
     print("Chart render tests for the large-file limits")
     print(f"chart: {CHART}")
@@ -205,11 +285,12 @@ def main() -> int:
     test_values_render_as_decimal_integers()
     test_rejected_values()
     test_server_conf_takes_both()
+    test_key_expiry_warn_days()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")
         return 1
-    print("both limits reach server.conf as plain decimal integers")
+    print("each value reaches server.conf as a plain decimal integer")
     return 0
 
 
