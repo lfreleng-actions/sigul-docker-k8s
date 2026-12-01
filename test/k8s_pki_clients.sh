@@ -29,6 +29,14 @@
 #     size and the limit and the reason in the server's log, and the
 #     next request is served
 #
+# And it proves what the server does with an expired signing key
+# (#203): a key whose signing subkey expires three minutes after it is
+# made, imported subkey-only, signs; once the subkey has expired, the
+# client's error names the key and its expiry date, the server logs one
+# ERROR line for it and no traceback, and the next request is served;
+# after the extended public key is imported into the server's keyring,
+# the key signs again. The wait overlaps the checks in between.
+#
 # The Compose stack the other integration tests use has no PKI
 # bootstrap Job, so this runs the chart's own.
 #
@@ -471,6 +479,59 @@ sign_as() {
         sign-text -o "${output}" "${KEY}" /workspace/msg.txt
 }
 
+### A key about to expire (#203) ####################################
+
+# A key whose signing subkey expires EXPIRING_LIFETIME seconds after it
+# is made, imported subkey-only as a project hands over a signing key.
+# It signs now; the checks after the expiry report wait for it to expire,
+# so the sections between them make up most of the wait. key-expiry.sh
+# lists it too, as DUE, which its checks allow for.
+EXPIRING_KEY=pki-clients-expiring-key
+EXPIRING_LIFETIME=180
+EXPIRING_HOME=/workspace/expiring-gnupg
+EXPIRING_IMPORT_PASSPHRASE="$(genpw)"
+EXPIRING_KEY_PASSPHRASE="$(genpw)"
+expiring_gpg() {
+    # expiring_gpg GPG-ARGS..., the key's passphrase as stdin
+    printf '%s' "${EXPIRING_IMPORT_PASSPHRASE}" | in_toolbox gpg \
+        --homedir "${EXPIRING_HOME}" --batch --pinentry-mode loopback \
+        --passphrase-fd 0 "$@"
+}
+# gpg --with-colons names its fingerprint record this; spelled out,
+# codespell reads it as a typo.
+FINGERPRINT_RECORD="f""pr"
+expiring_listing() {
+    in_toolbox gpg --homedir "${EXPIRING_HOME}" --with-colons --list-keys
+}
+in_toolbox mkdir -m 700 -p "${EXPIRING_HOME}" >/dev/null
+expiring_gpg --quick-gen-key 'Sigul expiry test <expiry@example.invalid>' \
+    rsa2048 cert never >/dev/null
+EXPIRING_PRIMARY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec { print $10; exit }')"
+expiring_gpg --quick-add-key "${EXPIRING_PRIMARY}" rsa2048 sign \
+    "seconds=${EXPIRING_LIFETIME}" >/dev/null
+EXPIRING_SUBKEY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec { print $10 }' | sed -n 2p)"
+EXPIRES_AT="$(expiring_listing | awk -F: '$1 == "sub" { print $7; exit }')"
+EXPIRED_ON="$(date -u -d "@${EXPIRES_AT}" +%Y-%m-%dT%H:%M:%SZ)"
+expiring_gpg --yes --armor --output /workspace/expiring-key.asc \
+    --export-secret-subkeys "${EXPIRING_SUBKEY}!" >/dev/null
+admin_step "import-key ${EXPIRING_KEY}, subkey-only, expiring at ${EXPIRED_ON}" \
+    "${ADMIN_PASSWORD}" "${EXPIRING_IMPORT_PASSPHRASE}" "${EXPIRING_KEY_PASSPHRASE}" \
+    -- import-key --key-admin admin "${EXPIRING_KEY}" /workspace/expiring-key.asc
+
+sign_expiring() {
+    # sign_expiring OUTPUT: sign as the admin with the expiring key
+    printf '%s\0' "${EXPIRING_KEY_PASSPHRASE}" | sigul_as "${ADMIN_CONF}" \
+        sign-text -o "$1" "${EXPIRING_KEY}" /workspace/msg.txt
+}
+
+if out="$(sign_expiring /workspace/expiring.asc)" \
+        && in_toolbox grep -q 'BEGIN PGP SIGNATURE' /workspace/expiring.asc; then
+    pass "${EXPIRING_KEY} signs before its subkey expires"
+else
+    fail "${EXPIRING_KEY} signs before its subkey expires"
+    printf '%s\n' "${out}"
+fi
+
 ### The checks #######################################################
 
 if out="$(sign_as "${CANARY_CONF}" "${CANARY_KEY_PASSPHRASE}" /workspace/canary.asc)" \
@@ -902,6 +963,75 @@ if grep -qF -- "${ADMIN_PASSWORD}" <<< "${expiry_out}"; then
     fail "key-expiry.sh prints no admin password"
 else
     pass "key-expiry.sh prints no admin password"
+fi
+
+### Signing with an expired key (#203) ###############################
+
+# wait_for_log_count PATTERN ABOVE: the count once it exceeds ABOVE, or
+# after 30 s; the log reaches kubectl a moment after the request ends.
+wait_for_log_count() {
+    local count deadline=$((SECONDS + 30))
+    count="$(server_log_count "$1")"
+    while [ "${count}" -le "$2" ] && [ "${SECONDS}" -lt "${deadline}" ]; do
+        sleep 1
+        count="$(server_log_count "$1")"
+    done
+    printf '%s\n' "${count}"
+}
+
+expiry_wait=$((EXPIRES_AT - $(date +%s) + 5))
+if [ "${expiry_wait}" -gt 0 ]; then
+    log "waiting ${expiry_wait} s for ${EXPIRING_KEY}'s subkey to expire"
+    sleep "${expiry_wait}"
+fi
+
+refused_pattern="ERROR: Refused to sign with key ${EXPIRING_KEY} expired on ${EXPIRED_ON}"
+refusals_before="$(server_log_count "${refused_pattern}")"
+tracebacks_before="$(server_log_count 'Traceback')"
+errors_before="$(server_log_count 'ERROR: ')"
+expired_error="Error: The signing key has expired: key ${EXPIRING_KEY} expired on ${EXPIRED_ON} (signing subkey ${EXPIRING_SUBKEY})"
+if out="$(sign_expiring /workspace/expired.asc)"; then
+    fail "signing with ${EXPIRING_KEY} fails once its subkey has expired"
+elif [[ "${out}" == *"${expired_error}"* ]]; then
+    pass "the client names the expired key and its expiry: '${expired_error}'"
+else
+    fail "the client names the expired key and its expiry: wanted '${expired_error}', got '${out//$'\n'/ }'"
+fi
+refusals_after="$(wait_for_log_count "${refused_pattern}" "${refusals_before}")"
+tracebacks_after="$(server_log_count 'Traceback')"
+errors_after="$(server_log_count 'ERROR: ')"
+# The server's log may reach both sources server_log_count reads, so the
+# refusal is the one ERROR line if every new ERROR line is the refusal.
+if [ "${refusals_after}" -gt "${refusals_before}" ] \
+        && [ $((errors_after - errors_before)) -eq $((refusals_after - refusals_before)) ] \
+        && [ "${tracebacks_after}" -eq "${tracebacks_before}" ]; then
+    pass "the server logs the refusal as its one ERROR line, with no traceback"
+else
+    fail "the server logs the refusal as its one ERROR line, with no traceback: refusals ${refusals_before} -> ${refusals_after}, ERROR lines ${errors_before} -> ${errors_after}, tracebacks ${tracebacks_before} -> ${tracebacks_after}"
+fi
+
+if sign_as "${OTHER_CONF}" "${OTHER_KEY_PASSPHRASE}" /workspace/after-expired.asc >/dev/null; then
+    pass "the next request, for ${KEY}, is served"
+else
+    fail "the next request, for ${KEY}, is served"
+fi
+
+# Extend the subkey and import the public key alone into the server's
+# keyring, as the chart README describes; the secret is unchanged.
+expiring_gpg --quick-set-expire "${EXPIRING_PRIMARY}" 1y "${EXPIRING_SUBKEY}" >/dev/null
+if in_toolbox gpg --homedir "${EXPIRING_HOME}" --armor --export "${EXPIRING_PRIMARY}" \
+        | kube exec -i "${SERVER_POD}" -c server -- \
+            gpg --homedir /var/lib/sigul/server/gnupg --batch --import >/dev/null 2>&1; then
+    pass "the extended public key imports into the server's keyring"
+else
+    fail "the extended public key imports into the server's keyring"
+fi
+if out="$(sign_expiring /workspace/extended.asc)" \
+        && in_toolbox grep -q 'BEGIN PGP SIGNATURE' /workspace/extended.asc; then
+    pass "once its expiry is extended, ${EXPIRING_KEY} signs again"
+else
+    fail "once its expiry is extended, ${EXPIRING_KEY} signs again"
+    printf '%s\n' "${out}"
 fi
 
 ### Cutting off a client (README runbook) ############################

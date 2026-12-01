@@ -1349,37 +1349,61 @@ def test_memory_limit() -> None:
     )
 
 
+def _later_patches() -> list[str]:
+    """The patches applied after patch 26, newest first.
+
+    Their context can sit on lines patch 26 adds, as patch 29's does in
+    errors.py, so they come out before it.
+    """
+    directory = os.path.dirname(os.path.abspath(PATCH))
+    name = os.path.basename(PATCH)
+    later = [
+        os.path.join(directory, other)
+        for other in os.listdir(directory)
+        if other.endswith(".patch") and other[:1].isdigit() and other > name
+    ]
+    return sorted(later, reverse=True)
+
+
 def _older_lib() -> str | None:
     """A copy of the code under test with patch 26 taken out again.
 
-    That is the code an older peer runs. None, with a failed check, if
-    the patch does not come out.
+    The patches after it come out first, newest first, so the copy is
+    the code as it was before patch 26: the code an older peer runs.
+    None, with a failed check, if a patch does not come out.
     """
     older = os.path.join(tempfile.mkdtemp(prefix="sigul-payload-limit-"), "older")
     os.mkdir(older)
     for name in os.listdir(SIGUL_LIB):
         if name.endswith(".py"):
             _ = shutil.copy(os.path.join(SIGUL_LIB, name), older)
-    # --force: never ask, and never take the patch for one to apply
-    # forwards, which is what code without it would otherwise get.
-    command = [
-        "patch", "--reverse", "--force", "--strip=2", "--silent",
-        "--no-backup-if-mismatch", f"--directory={older}",
-        f"--input={os.path.abspath(PATCH)}",
-    ]  # fmt: skip
-    try:
-        done = subprocess.run(
-            command,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        problem = "" if done.returncode == 0 else f"{done.stdout}{done.stderr}".strip()
-    except OSError as e:
-        problem = str(e)
+    problem = ""
+    for patch in [*_later_patches(), os.path.abspath(PATCH)]:
+        # --force: never ask, and never take the patch for one to apply
+        # forwards, which is what code without it would otherwise get.
+        command = [
+            "patch", "--reverse", "--force", "--strip=2", "--silent",
+            "--no-backup-if-mismatch", f"--directory={older}",
+            f"--input={patch}",
+        ]  # fmt: skip
+        try:
+            done = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if done.returncode != 0:
+                output = f"{done.stdout}{done.stderr}".strip()
+                problem = f"{os.path.basename(patch)}: {output}"
+        except OSError as e:
+            problem = str(e)
+        if problem:
+            break
     check(
-        "patch 26 comes out of a copy of the code, which stands for an older peer",
+        "patch 26 and those after it come out of a copy of the code,"
+        + " which stands for an older peer",
         not problem,
         problem or older,
     )
