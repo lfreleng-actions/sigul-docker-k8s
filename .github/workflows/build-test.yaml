@@ -1396,6 +1396,27 @@ jobs:
             "${SIGUL_SERVER_IMAGE}" \
             /test/test_server_subkey_import.py
 
+      - name: 'Test an expired signing key'
+        shell: bash
+        env:
+          SIGUL_SERVER_IMAGE: >-
+            server-${{
+              steps.runner-arch.outputs.platform-id
+            }}-image:test
+        run: |
+          # Regression guard for patches/29. Signing with a key whose
+          # primary key or every signing subkey has expired failed with
+          # a traceback and "Unknown error". Runs the server's own
+          # import, expiry check and signing code against keys made
+          # already expired, checks each failure names the key and its
+          # expiry date, and that extending the key lets it sign again.
+          docker run --rm \
+            --user 1000:1000 \
+            -v "${PWD}/test:/test:ro" \
+            --entrypoint python3 \
+            "${SIGUL_SERVER_IMAGE}" \
+            /test/test_server_key_expiry.py
+
       - name: 'Test a request child crash'
         shell: bash
         env:

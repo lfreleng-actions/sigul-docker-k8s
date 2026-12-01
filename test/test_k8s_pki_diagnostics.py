@@ -44,6 +44,11 @@
 #     brings /tmp's total over the file's size is not taken for the
 #     whole file: the upload's end is the time its own file is whole
 #
+# The stand-ins also play the expiring key the script signs with
+# (#203): its gpg listing, a signing subkey that lasts EXPIRING_LIFETIME
+# seconds, the server's refusal and log line once it has expired, and
+# signing again once the extended public key reaches the server.
+#
 # Needs bash and coreutils only:
 #   python3 test/test_k8s_pki_diagnostics.py
 
@@ -83,6 +88,10 @@ FAILED_SAMPLE_DELAY = 3
 # With STUB_PARTIAL_PAYLOAD, how long the upload stays a byte short,
 # once the sampler has seen it so, before it completes.
 PARTIAL_DELAY = 5
+# How long the expiring key's signing subkey lasts in the stand-in, in
+# place of the script's three minutes, so a passing run's wait for its
+# expiry stays a few seconds.
+EXPIRING_LIFETIME = 3
 
 FAILURES: list[str] = []
 
@@ -177,6 +186,8 @@ pod_of() {
 server_log="${STUB_STATE}/server.log"
 tmp_bytes="${STUB_STATE}/tmp-bytes"
 sampled="${STUB_STATE}/sampled"
+expiring_primary=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+expiring_subkey=BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB
 # in_tmp BYTES: the server's /tmp holds an upload of BYTES so far.
 in_tmp() {
     echo "$(($1 + 4096)) $1" > "${tmp_bytes}.new"
@@ -189,6 +200,37 @@ toolbox() {
     case " $* " in
         " df "*)
             echo "/dev/node 72G 30G 42G 42% /workspace" ;;
+        " gpg "*" --list-keys"*)
+            # The expiring key: its primary, then its signing subkey
+            # once added, expiring when the stand-in recorded.
+            rec="f""pr"
+            echo "pub:u:2048:1:0123456789ABCDEF:1:::u:::cC:"
+            echo "${rec}:::::::::${expiring_primary}:"
+            if [ -e "${STUB_STATE}/expires" ]; then
+                echo "sub:u:2048:1:FEDCBA9876543210:1:$(cat "${STUB_STATE}/expires"):::::s:"
+                echo "${rec}:::::::::${expiring_subkey}:"
+            fi ;;
+        " gpg "*" --quick-add-key "*)
+            # The subkey expires EXPIRING_LIFETIME s from now, however
+            # long the script asks for, so the wait fits the deadline.
+            echo "$(($(date +%s) + EXPIRING_LIFETIME))" > "${STUB_STATE}/expires" ;;
+        " gpg "*" --quick-set-expire "*)
+            touch "${STUB_STATE}/extended" ;;
+        " gpg "*" --export "*)
+            echo "extended public key" ;;
+        " sigul "*" sign-text "*" pki-clients-expiring-key "*)
+            expires="$(cat "${STUB_STATE}/expires")"
+            if [ "$(date +%s)" -lt "${expires}" ] \
+                    || [ -e "${STUB_STATE}/server-extended" ]; then
+                return 0
+            fi
+            on="$(date -u -d "@${expires}" +%Y-%m-%dT%H:%M:%SZ)"
+            what="key pki-clients-expiring-key expired on ${on}"
+            what="${what} (signing subkey ${expiring_subkey})"
+            echo "ERROR: Refused to sign with ${what}" >> "${server_log}"
+            echo "Error: The signing key has expired: ${what};" \
+                "extend its expiry to sign with it"
+            return 1 ;;
         " bash /scripts/key-expiry.sh "*)
             fingerprint=0123456789ABCDEF0123456789ABCDEF01234567
             echo "OK key=pki-clients-test-key primary=${fingerprint} signing=${fingerprint}" \
@@ -297,6 +339,14 @@ case "$1 $2" in
     "logs "*) echo "previous $2 $4 $*" ;;
     "exec sigul-bridge-abc") echo "bridge daemon log" ;;
     "exec -i")
+        if [ "$3" = sigul-server-0 ]; then
+            # The extended public key, imported into the server's
+            # keyring: the expiring key signs again.
+            [ ! -e "${STUB_STATE}/extended" ] \
+                || touch "${STUB_STATE}/server-extended"
+            cat > /dev/null
+            exit 0
+        fi
         shift 6
         toolbox "$@" ;;
     "exec sigul-server-0")
@@ -317,6 +367,7 @@ esac
     .replace("FAILED_SAMPLE_DELAY", str(FAILED_SAMPLE_DELAY))
     .replace("FAILED_SAMPLE_COUNT", str(FAILED_SAMPLES))
     .replace("PARTIAL_DELAY", str(PARTIAL_DELAY))
+    .replace("EXPIRING_LIFETIME", str(EXPIRING_LIFETIME))
 )
 
 

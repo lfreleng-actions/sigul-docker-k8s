@@ -1440,7 +1440,9 @@ does: the check gives `read_request` what a bridge that knew one more
 operation would forward.
 
 For the older peers the test takes this patch out of a copy of the
-code with `patch --reverse`, so CI mounts `patches/` beside `test/`.
+code with `patch --reverse`, after the patches applied after it, newest
+first, whose context can sit on lines this one adds; so CI mounts
+`patches/` beside `test/`.
 An older client against the patched bridge and server, and a patched
 client against an older bridge and server, must each fail a file one
 byte over the limit and one 2 GiB over with an I/O error, the second
@@ -1624,6 +1626,108 @@ secret's old-passphrase prompt with the new passphrase, and the session
 fails. All three secrets must come out on the new passphrase, with no
 error. Without the acceptance of a repaired complete key, the import is
 refused with `GPGError`.
+
+### 29-fix-report-expired-signing-key.patch
+
+**Status:** MEDIUM - a key that has expired fails every signing request
+without saying why
+**Upstream Status:** Local fork (upstream Sigul is unmaintained; see below)
+**Affects:** Server, client
+
+**Problem:**
+GnuPG refuses to sign with a key whose primary key, or whose every
+signing subkey, has expired: the binding signature no longer holds,
+although the secret is present. gpgme reported that as `No secret key`
+or `Unusable secret key`. For `sign-text`, `sign-data`, `sign-git-tag`,
+`sign-ostree` and `sign-container` the request child died on the
+unhandled `GPGMEError`, the server logged `Unexpected exception` with a
+traceback, and the client saw only `I/O error: EOFError()`. `sign-rpm`
+and `sign-rpms` failed inside `rpmsign` with `Unknown error`. This
+happens the moment the expiry passes, to a key that signed until then,
+and `import-key` accepted a key that had already expired without a word
+(#203).
+
+**Fix:**
+`server_common.gpg_signing_key_expiry` reads the key's validity from
+gpgme's secret-key listing, not from GnuPG's error text. The key has
+expired only if the server holds the secret of a signing-capable
+(sub)key that is not revoked, and its primary key has expired or every
+such (sub)key has; it then returns the expired (sub)key's fingerprint
+and expiry. A missing key or secret is not an expiry, nor is a key
+whose secrets present cannot sign, as extending it would not let it
+sign. Each of the seven GnuPG signing requests above checks the key
+after its key-type check, through `refuse_expired_key`. An expired key
+gets the new error code `KEY_EXPIRED` (18), with a message such as
+`key NAME expired on 2026-01-02T00:00:00Z (signing subkey FINGERPRINT); extend
+its expiry to sign with it`, and the server logs one `ERROR` line,
+`Refused to sign with key NAME expired on ...`, with no traceback. The
+request child exits as for any refused request. The client prints:
+
+<!-- markdownlint-disable MD013 -->
+
+```text
+Error: The signing key has expired: key NAME expired on 2026-01-02T00:00:00Z (signing subkey FINGERPRINT); extend its expiry to sign with it
+```
+
+<!-- markdownlint-enable MD013 -->
+
+`sign-pe` and `sign-certificate` use NSS or X.509 keys and are
+unchanged. A reply field holds 255 bytes at most, so for a key name
+long enough to pass it the server shortens the name alone, ending it in
+`...`, and the message keeps the expiry date; the log line keeps the
+name whole.
+
+Upstream's client printed an error reply's `message` field as the repr
+of its bytes, `b'key NAME expired on ...'`, so this patch also gives
+`client.py` a `printable_message` helper. It prints the field as text,
+printable ASCII alone with anything else as a `\xNN` escape, as patch
+26's early refusal already did. The reply to a request, a `sign-rpms`
+subreply and patch 26's early refusal all print through it. A client
+without this patch prints
+`Error: Error 18: b'key NAME expired on ...'`.
+
+`gpg_signature`, `gpg_clearsign` and `gpg_detached_signature` also turn
+a signing failure into `GPGKeyExpiredError` when the key turns out to
+have expired, and `request_handling_child` refuses the request for it
+through the same `send_key_expired` as the check, so a key that expires
+between the check and the signature gets the same reply and log line.
+In `sign-rpms --head-signing` the signing runs in a worker thread, so
+such a key fails that RPM's subrequest as `Unknown error`, as before.
+Any other failure, a wrong passphrase among them, keeps its own
+exception. `import-key` still accepts a key that has already expired,
+and logs a `WARNING` naming the key and its expiry.
+
+Moving the expiry needs no new secret: importing the key's updated
+public key into the server's keyring is enough, and the next request
+signs. The chart README's "Key expiry" section describes it.
+
+**Test:** `test/test_server_key_expiry.py` makes keys with gpg's
+`--faked-system-time`, so each was created on 2020-01-01 and expired on
+2020-01-02T00:00:00Z, and runs the server's own import, re-protection,
+expiry check and signing code. A complete key with an expired signing
+subkey imports with the warning; `gpg_detached_signature`,
+`gpg_signature`, `gpg_clearsign` and the check before signing raise
+`GPGKeyExpiredError` naming the subkey and the date. Once its public
+key, extended, is imported, it signs. An expired primary key and a
+subkey-only key with an expired subkey are named too. A key with one
+expired and one valid signing subkey signs; a wrong passphrase and a
+missing key raise other errors, and so does an expired primary key whose
+only secret held is an encryption subkey's. The server's own
+`request_handling_child`, over a stand-in connection whose signing
+raises `GPGKeyExpiredError`, sends the `KEY_EXPIRED` reply naming the
+key and logs one `ERROR` line. The client's own `read_response`, fed
+the `KEY_EXPIRED` reply `send_key_expired` builds, must print the
+message as text, with no `b'` prefix, and the message for a key name of
+255 bytes must fit its field with the name shortened and the expiry
+date kept; with the server side of this patch
+alone, both checks fail. Without the patch the test fails at
+once, as `GPGKeyExpiredError` is missing. `test/k8s_pki_clients.sh`
+imports a subkey-only key whose signing subkey expires three minutes
+after it is made and signs with it. Once the subkey has expired, the
+client's error must name the key and its expiry, the server must log
+the refusal as its one `ERROR` line with no traceback, and the next
+request must be served. After the extended public key is imported into
+the server's keyring, the key must sign again.
 
 ## Applying Patches
 
