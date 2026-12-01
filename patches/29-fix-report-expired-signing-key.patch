@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+#
+# Report an expired signing key as such. GnuPG refuses to sign with a
+# key whose primary key, or whose every signing subkey, has expired.
+# gpgme reported that as "No secret key" or "Unusable secret key", the
+# request child died on the unhandled exception, and the client saw only
+# "I/O error: EOFError()"; sign-rpm and sign-rpms failed inside rpmsign
+# with "Unknown error". Nothing named the expiry (#203).
+#
+# Each GnuPG signing request now checks the key before it signs. When the
+# primary key has expired, or each signing subkey with a secret present
+# has, the server logs one ERROR line naming the key and the expiry date
+# (UTC, ISO 8601), with no traceback, and replies with the new error code
+# KEY_EXPIRED (18) and a message carrying the same text. The server goes
+# on serving other requests. A missing secret, a key with no signing
+# secret among those present, and a wrong passphrase are not expiries
+# and fail as before. gpg_signature,
+# gpg_clearsign and gpg_detached_signature also raise GPGKeyExpiredError
+# when gpg refuses a key that has expired, and the request child refuses
+# the request for it the same way, so a key that expires between the
+# check and the signature gets the same reply and log line. import-key
+# still accepts a key that has already expired, and logs a WARNING
+# naming the key and its expiry.
+#
+# The client printed an error reply's message as the repr of its bytes,
+# "b'key ... expired on ...'". It now prints it as text, printable
+# ASCII alone, as patch 26 does for its early refusal, in the reply to a
+# request and in a sign-rpms subreply alike. A reply field holds 255
+# bytes at most, so the server shortens a key name long enough to pass
+# it, ending it in "...", and keeps the expiry date. See
+# patches/README.md.
+#
+--- a/src/errors.py
++++ b/src/errors.py
+@@ -33,6 +33,7 @@
+ DECRYPT_FAILED = 15
+ UNSUPPORTED_KEYTYPE = 16
+ PAYLOAD_TOO_LARGE = 17
++KEY_EXPIRED = 18
+
+ _messages = {
+     OK: 'No error',
+@@ -53,6 +54,7 @@
+     DECRYPT_FAILED: 'Decryption failed',
+     UNSUPPORTED_KEYTYPE: 'Unsupported keytype for operation',
+     PAYLOAD_TOO_LARGE: 'The payload is larger than the server accepts',
++    KEY_EXPIRED: 'The signing key has expired',
+ }
+
+
+--- a/src/server_common.py
++++ b/src/server_common.py
+@@ -933,6 +933,92 @@
+     return ctx.sigul_decrypt_symmetric(ciphertext, passphrase)
+
+
++class GPGKeyExpiredError(GPGError):
++    '''The key, or each of its signing subkeys, has expired.'''
++
++    def __init__(self, fingerprint, expired_fingerprint, expires):
++        self.fingerprint = fingerprint
++        self.expired_fingerprint = expired_fingerprint
++        self.expires = expires
++        super(GPGKeyExpiredError, self).__init__(self.describe(fingerprint))
++
++    def expiry_date(self):
++        '''Return the expiry as a UTC ISO 8601 string.'''
++        return gpg_format_time(self.expires)
++
++    def describe(self, key_name):
++        '''Return a one-line description naming key_name.'''
++        text = 'key {0!s} expired on {1!s}'.format(key_name,
++                                                   self.expiry_date())
++        if self.expired_fingerprint != self.fingerprint:
++            text += ' (signing subkey {0!s})'.format(self.expired_fingerprint)
++        return text
++
++
++def gpg_format_time(timestamp):
++    '''Return a Unix timestamp as a UTC ISO 8601 string.'''
++    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(timestamp))
++
++
++def gpg_signing_key_expiry(config, fingerprint):
++    '''Return (fingerprint, expiry) of the expired key that blocks signing.
++
++    Return None if the key can still sign, or fails for another reason: a
++    missing key, or no signing (sub)key with a secret, is not an expiry,
++    as extending the key would not let it sign. If the primary key has
++    expired, return it; otherwise, if every signing subkey with a secret
++    has expired, return the one that expired last.
++
++    '''
++    try:
++        key = _gpg_open(config).get_key(fingerprint, True)
++    except (ourgpg.GPGMEError, KeyError):
++        return None
++    if key is None or not key.subkeys:
++        return None
++    signing = [subkey for subkey in key.subkeys
++               if subkey.can_sign and subkey.secret and not subkey.revoked]
++    if not signing:
++        return None
++    primary = key.subkeys[0]
++    if primary.expired:
++        return (primary.fpr, primary.expires)  # codespell:ignore fpr
++    if not all(subkey.expired for subkey in signing):
++        return None
++    last = max(signing, key=lambda subkey: subkey.expires)
++    return (last.fpr, last.expires)  # codespell:ignore fpr
++
++
++def gpg_check_signing_key(config, fingerprint):
++    '''Raise GPGKeyExpiredError if the key cannot sign because it expired.'''
++    expiry = gpg_signing_key_expiry(config, fingerprint)
++    if expiry is not None:
++        raise GPGKeyExpiredError(fingerprint, expiry[0], expiry[1])
++
++
++def gpg_warn_expired_import(config, key_name, fingerprint):
++    '''Log a warning if an imported key cannot sign because it expired.'''
++    try:
++        gpg_check_signing_key(config, fingerprint)
++    except GPGKeyExpiredError as e:
++        logging.warning('Imported %s; it cannot sign until its expiry is '
++                        'extended', e.describe(key_name))
++
++
++def _gpg_sign(config, ctx, fingerprint, plaintext, sig, mode):
++    '''Sign with ctx, reporting a failure caused by key expiry as such.'''
++    try:
++        ctx.sign(plaintext, sig, mode)
++    except Exception as e:
++        try:
++            expiry = gpg_signing_key_expiry(config, fingerprint)
++        except Exception:
++            expiry = None
++        if expiry is None:
++            raise
++        raise GPGKeyExpiredError(fingerprint, expiry[0], expiry[1]) from e
++
++
+ def gpg_signature(config, signature_file, cleartext_file, fingerprint,
+                   passphrase, armor):
+     '''Create a normal signature.
+@@ -947,7 +1033,8 @@
+     ctx.signers = (key,)
+     ctx.armor = armor
+     ctx.textmode = False
+-    ctx.sign(cleartext_file, signature_file, ourgpg.constants.SIG_MODE_NORMAL)
++    _gpg_sign(config, ctx, fingerprint, cleartext_file, signature_file,
++              ourgpg.constants.SIG_MODE_NORMAL)
+
+
+ def gpg_decrypt(config, cleartext_file, encrypted_file, fingerprint,
+@@ -985,7 +1072,8 @@
+     ctx.sigul_set_passphrase(passphrase, fingerprint)
+     key = ctx.get_key(fingerprint, True)
+     ctx.signers = (key,)
+-    ctx.sign(cleartext_file, signed_file, ourgpg.constants.SIG_MODE_CLEAR)
++    _gpg_sign(config, ctx, fingerprint, cleartext_file, signed_file,
++              ourgpg.constants.SIG_MODE_CLEAR)
+
+
+ def gpg_detached_signature(config, signature_file, cleartext_file, fingerprint,
+@@ -1002,7 +1090,8 @@
+     ctx.signers = (key,)
+     ctx.armor = armor
+     ctx.textmode = False
+-    ctx.sign(cleartext_file, signature_file, ourgpg.constants.SIG_MODE_DETACH)
++    _gpg_sign(config, ctx, fingerprint, cleartext_file, signature_file,
++              ourgpg.constants.SIG_MODE_DETACH)
+
+
+ def x509_name_from_rfc4514_string(full_string):
+--- a/src/server.py
++++ b/src/server.py
+@@ -1778,6 +1778,9 @@
+             remove_non_gnupg_key(conn.config, fingerprint)
+         raise
+
++    if keytype == KeyTypeEnum.gnupg:
++        server_common.gpg_warn_expired_import(conn.config, key_name,
++                                              fingerprint)
+     conn.send_reply_ok_only()
+
+
+@@ -1957,11 +1960,47 @@
+     conn.send_reply_ok_only()
+
+
++def key_expired_message(key_name, error):
++    '''Return the expiry reply's message for key_name, as error says.
++
++    A reply field holds 255 bytes at most, which a long key name passes:
++    the name alone is then shortened, ending in "...", so the expiry date
++    and the rest of the message survive.
++
++    '''
++    suffix = '; extend its expiry to sign with it'
++    message = error.describe(key_name) + suffix
++    excess = len(message.encode('utf-8')) - 255
++    if excess > 0:
++        name = key_name.encode('utf-8')
++        shortened = name[:max(len(name) - excess - 3, 0)].decode('utf-8',
++                                                                 'ignore')
++        message = error.describe(shortened + '...') + suffix
++    return message
++
++
++def send_key_expired(conn, key_name, error):
++    '''Refuse the request because key_name has expired, as error says.'''
++    logging.error('Refused to sign with %s', error.describe(key_name))
++    conn.send_error(errors.KEY_EXPIRED,
++                    message=key_expired_message(key_name, error),
++                    log_it=False)
++
++
++def refuse_expired_key(conn, key):
++    '''Refuse the request if key cannot sign because it has expired.'''
++    try:
++        server_common.gpg_check_signing_key(conn.config, key.fingerprint)
++    except server_common.GPGKeyExpiredError as e:
++        send_key_expired(conn, key.name, e)
++
++
+ @request_handler(payload_storage=RequestHandler.PAYLOAD_FILE)
+ def cmd_sign_text(db, conn):
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+     signed_file = tempfile.TemporaryFile()
+     try:
+         server_common.gpg_clearsign(
+@@ -1984,6 +2023,7 @@
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+     signature_file = tempfile.TemporaryFile()
+     armor = conn.outer_field_bool('armor')
+     if armor is None:
+@@ -2038,6 +2078,7 @@
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+
+     tag_lines = conn.payload_file.readlines()
+     tag_lines = [line.decode("utf-8") for line in tag_lines]
+@@ -2079,6 +2120,7 @@
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+
+     if settings.have_ostree != 'yes':
+         raise InvalidRequestError('OSTree support not enabled')
+@@ -2373,6 +2415,7 @@
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+
+     checksum = hashlib.sha256(conn.payload_file.read()).hexdigest()
+
+@@ -2621,6 +2664,7 @@
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+
+     file_key_access = None
+     file_key_passphrase = None
+@@ -2844,6 +2888,7 @@
+     (access, key_passphrase) = conn.authenticate_user(db)
+     if access.key.keytype != KeyTypeEnum.gnupg:
+         conn.send_error(errors.UNSUPPORTED_KEYTYPE)
++    refuse_expired_key(conn, access.key)
+
+     file_key_access = None
+     file_key_passphrase = None
+@@ -3002,7 +3047,15 @@
+                     _peer_cn = '?'
+                 _adbg('request_handling_child: handler=%r peer_cn=%r',
+                       type(handler).__name__, _peer_cn)
+-            handler.handler(db, conn)
++            try:
++                handler.handler(db, conn)
++            except server_common.GPGKeyExpiredError as e:
++                # The key expired after refuse_expired_key checked it,
++                # before any reply was sent.
++                key = db.query(Key).filter_by(
++                    fingerprint=e.fingerprint).first()
++                send_key_expired(conn, e.fingerprint if key is None
++                                 else key.name, e)
+         finally:
+             try:
+                 conn.close()
+--- a/src/client.py
++++ b/src/client.py
+@@ -93,6 +93,18 @@
+     return s
+
+
++def printable_message(message):
++    '''Return a reply's message field, received as bytes, as text.
++
++    Leave it nothing a terminal or a log would act on: no line break, no
++    control or escape sequence, no other script.
++
++    '''
++    return ''.join(chr(c) if 0x20 <= c < 0x7F and c != 0x5C
++                   else '\\x{0:02x}'.format(c)
++                   for c in bytearray(message))
++
++
+ class ClientsConnection(object):
+     '''A connection to the bridge/server.'''
+
+@@ -197,15 +209,9 @@
+             raise InvalidResponseError('Unexpected early response')
+         message = fields.get('message')
+         if message is not None:
+-            # Whoever holds the bridge can have written this, so leave
+-            # it nothing a terminal or a log would act on: no line
+-            # break, no control or escape sequence, no other script.
+-            message = ''.join(
+-                chr(c) if 0x20 <= c < 0x7F and c != 0x5C
+-                else '\\x{0:02x}'.format(c)
+-                for c in bytearray(message))
++            # Whoever holds the bridge can have written this.
+             raise ClientError('Error: {0!s}: {1!s}'.format(
+-                errors.message(error_code), message))
++                errors.message(error_code), printable_message(message)))
+         raise ClientError('Error: {0!s}'.format(errors.message(error_code)))
+
+     def empty_payload(self):
+@@ -287,7 +293,8 @@
+             if message is not None:
+                 raise ClientError(
+                     'Error: {0!s}: {1!s}'.format(
+-                        errors.message(error_code), message))
++                        errors.message(error_code),
++                        printable_message(message)))
+             else:
+                 raise ClientError(
+                     'Error: {0!s}'.format(
+@@ -1678,7 +1685,8 @@
+                 message = fields.get('message')
+                 if message is not None:
+                     msg = '{0!s}: {1!s}'.format(
+-                        errors.message(error_code), message)
++                        errors.message(error_code),
++                        printable_message(message))
+                 else:
+                     msg = errors.message(error_code)
+                 self.results[arg_idx] = msg

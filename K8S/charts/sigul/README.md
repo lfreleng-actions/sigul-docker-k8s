@@ -729,6 +729,58 @@ Exit status:
   `sigul` command (a wrong admin password, say) or a public key `gpg`
   cannot read
 
+### Signing with an expired key
+
+GnuPG cannot sign with a key once its primary key has expired, or once
+every signing subkey whose secret the server holds has. The server
+checks this before each GnuPG signing request (`sign-text`,
+`sign-data`, `sign-git-tag`, `sign-ostree`, `sign-container`,
+`sign-rpm` and `sign-rpms`) and refuses it with an error that names
+the key and its expiry in UTC, ISO 8601:
+
+<!-- markdownlint-disable MD013 -->
+
+```text
+Error: The signing key has expired: key release expired on 2026-04-21T12:00:00Z (signing subkey CAE259C15E1063977DCF2B016CCFDCE7E36B8B3B); extend its expiry to sign with it
+```
+
+The server logs one `ERROR` line for the refusal, with no traceback,
+and goes on serving other requests:
+
+```text
+ERROR: Refused to sign with key release expired on 2026-04-21T12:00:00Z (signing subkey CAE259C15E1063977DCF2B016CCFDCE7E36B8B3B)
+```
+
+A wrong passphrase or a missing secret key fails with its own error,
+never this one, as does a key none of whose secrets on the server can
+sign. `import-key` still accepts a key that has already expired, and
+the server logs a `WARNING` for it:
+
+```text
+WARNING: Imported key release expired on 2026-04-21T12:00:00Z (signing subkey CAE259C15E1063977DCF2B016CCFDCE7E36B8B3B); it cannot sign until its expiry is extended
+```
+
+<!-- markdownlint-enable MD013 -->
+
+### Extending a key
+
+Moving a key's expiry changes its public key alone; the secret the
+server holds stays as it is. Extend the key where its primary secret
+lives, offline for a subkey-only key, then import the updated public
+key into the server's keyring. The next request signs with it, with no
+restart:
+
+```sh
+gpg --quick-set-expire <primary-fingerprint> 1y <subkey-fingerprint>
+gpg --armor --export <primary-fingerprint> \
+  | kubectl exec -i statefulset/<release>-server -c server -- \
+      gpg --homedir /var/lib/sigul/server/gnupg --batch --import
+```
+
+Leave out `<subkey-fingerprint>` to extend the primary key itself.
+`get-public-key` then returns the extended key, which users of the key
+need to verify new signatures.
+
 ## Large files
 
 Two values bound how large a file the server signs. Each must be a
