@@ -25,7 +25,8 @@
 #
 # Variables: NSS_PASSWORD, SERVER_CERT_NICKNAME, BRIDGE_HOSTNAME,
 #            BRIDGE_PORT, LENIENT_USERNAME_CHECK,
-#            MAX_FILE_PAYLOAD_SIZE, REQUEST_TIMEOUT_SECONDS
+#            MAX_FILE_PAYLOAD_SIZE, REQUEST_TIMEOUT_SECONDS,
+#            KEY_EXPIRY_WARN_DAYS
 
 [server]
 bridge-hostname: ${BRIDGE_HOSTNAME}
@@ -40,6 +41,10 @@ signing-timeout: 60
 # arrival (patches/25). A server image without that patch ignores it
 # and keeps the hour.
 request-timeout: ${REQUEST_TIMEOUT_SECONDS}
+# server.keyExpiryWarnDays: how many days ahead the server warns in its
+# log of a signing key that expires, 0 for never (patches/30). A server
+# image without that patch ignores it.
+key-expiry-warn-days: ${KEY_EXPIRY_WARN_DAYS}
 # Matches the CI stack (scripts/cert-init.sh): authentication still
 # requires a CA-signed client cert AND the user's password. Strict
 # mode (CN == username) needs per-user client certs - a candidate

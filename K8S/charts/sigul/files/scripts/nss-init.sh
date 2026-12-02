@@ -21,6 +21,7 @@
 #   LENIENT_USERNAME_CHECK   (server) yes | no
 #   MAX_FILE_PAYLOAD_SIZE    (server) largest file payload, bytes
 #   REQUEST_TIMEOUT_SECONDS  (server) time one request may take
+#   KEY_EXPIRY_WARN_DAYS     (server) days ahead to warn of key expiry
 #
 # Mounts:
 #   /pki-input          Secrets: ca.crt, bridge.crt, <role>.p12
@@ -94,6 +95,7 @@ if [ -f "${TEMPLATE}" ]; then
         -e "s|\${LENIENT_USERNAME_CHECK}|${LENIENT_USERNAME_CHECK:-yes}|g" \
         -e "s|\${MAX_FILE_PAYLOAD_SIZE}|${MAX_FILE_PAYLOAD_SIZE:-1073741824}|g" \
         -e "s|\${REQUEST_TIMEOUT_SECONDS}|${REQUEST_TIMEOUT_SECONDS:-3600}|g" \
+        -e "s|\${KEY_EXPIRY_WARN_DAYS}|${KEY_EXPIRY_WARN_DAYS:-30}|g" \
         -e "s|\${BRIDGE_PORT}|${BRIDGE_PORT:-44333}|g" \
         -e "s|\${CLIENT_PORT}|${CLIENT_PORT:-44334}|g" \
         -e "s|\${SERVER_PORT}|${SERVER_PORT:-44333}|g" \

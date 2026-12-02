@@ -1417,6 +1417,27 @@ jobs:
             "${SIGUL_SERVER_IMAGE}" \
             /test/test_server_key_expiry.py
 
+      - name: 'Test the key expiry warning'
+        shell: bash
+        env:
+          SIGUL_SERVER_IMAGE: >-
+            server-${{
+              steps.runner-arch.outputs.platform-id
+            }}-image:test
+        run: |
+          # Regression guard for patches/30. Nothing warned of a signing
+          # key's expiry before a release failed on it. Runs the
+          # server's own check over keys that expire soon, later and
+          # already, checks the WARNING and INFO lines it logs, that a
+          # failing check only warns, and that the supervisor runs it
+          # beside its wait for a request child without delaying it.
+          docker run --rm \
+            --user 1000:1000 \
+            -v "${PWD}/test:/test:ro" \
+            --entrypoint python3 \
+            "${SIGUL_SERVER_IMAGE}" \
+            /test/test_server_key_expiry_warning.py
+
       - name: 'Test a request child crash'
         shell: bash
         env:

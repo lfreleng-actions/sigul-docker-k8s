@@ -729,6 +729,32 @@ Exit status:
   `sigul` command (a wrong admin password, say) or a public key `gpg`
   cannot read
 
+### Log warning
+
+The server checks its own keys too, at start and then once a day, and
+logs one `WARNING` line for each GnuPG key that has expired or expires
+within `server.keyExpiryWarnDays` days, default `30`. A key counts as
+expired by the same rule the server uses to refuse it (see the next
+section); when its primary key and its signing subkey both fall due, the
+line gives the earlier date, when signing stops. When no key is due, one
+`INFO` line gives the count checked:
+
+<!-- markdownlint-disable MD013 -->
+
+```text
+WARNING: Key release (31166058BF4A09B9897638742D3E15F57A9064F6) expires on 2026-04-21T12:00:00Z (signing subkey CAE259C15E1063977DCF2B016CCFDCE7E36B8B3B); extend its expiry before then
+WARNING: Key old-release (3E21C652237F6BD826834AF1B99F4395C7E780A5) expired on 2026-02-10T00:00:00Z; it cannot sign until its expiry is extended
+INFO: Key expiry check: 4 key(s) checked, none expires within 30 day(s)
+```
+
+<!-- markdownlint-enable MD013 -->
+
+A key the check cannot read, or a check that fails, logs a
+`WARNING` saying why, and no `INFO` line; the check
+runs again a day later. The check runs beside the server's wait for
+requests and delays none. Set `server.keyExpiryWarnDays` to `0` to turn
+it off; the render refuses anything but an integer from 0 to 3650.
+
 ### Signing with an expired key
 
 GnuPG cannot sign with a key once its primary key has expired, or once

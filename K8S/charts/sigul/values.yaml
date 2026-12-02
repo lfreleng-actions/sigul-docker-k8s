@@ -217,6 +217,14 @@ server:
   # render. Needs a server image carrying patches/25: an older one
   # ignores the setting and keeps the hour. See "Large files" too.
   requestTimeoutSeconds: 3600
+  # How many days ahead the server warns in its own log of a signing
+  # key that expires: once at start and then once a day, one WARNING
+  # line for each key that has expired or expires within this many
+  # days, or one INFO line when none does. 0 turns the check off. A
+  # non-negative integer of at most 3650; anything else fails the
+  # render. Needs a server image carrying patches/30: an older one
+  # ignores the setting. See the chart README, "Key expiry".
+  keyExpiryWarnDays: 30
   persistence:
     # Explicit StorageClass for the key-material volume, and the
     # supported way to consume a platform-managed class: on the

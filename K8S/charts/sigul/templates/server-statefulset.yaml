@@ -149,6 +149,8 @@ spec:
               value: {{ include "sigul.server.maxFilePayloadSize" . | quote }}
             - name: REQUEST_TIMEOUT_SECONDS
               value: {{ include "sigul.server.requestTimeoutSeconds" . | quote }}
+            - name: KEY_EXPIRY_WARN_DAYS
+              value: {{ include "sigul.server.keyExpiryWarnDays" . | quote }}
           volumeMounts:
             - name: scripts
               mountPath: /scripts
