@@ -115,7 +115,7 @@ auto-create-client-certs = true
 client-cert-validity = 365
 
 # Client certificate key size
-client-cert-key-size = 2048
+client-cert-key-size = 4096
 
 # Backup and recovery
 [backup]

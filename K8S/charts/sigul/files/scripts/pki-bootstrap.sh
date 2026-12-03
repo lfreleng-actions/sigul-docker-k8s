@@ -123,6 +123,9 @@ trap 'exit 130' INT
 : "${CA_VALIDITY_MONTHS:=120}"
 : "${CERT_VALIDITY_MONTHS:=24}"
 
+# RSA key size, in bits, for the CA and every certificate it issues.
+readonly KEY_SIZE=4096
+
 [ -n "${EXTERNAL_FQDN:-}" ] || die "EXTERNAL_FQDN not set"
 [ -n "${INTERNAL_FQDN:-}" ] || die "INTERNAL_FQDN not set"
 
@@ -638,10 +641,10 @@ SERIAL_BASE="$(date +%s)"
 log "Creating scratch NSS database (serial base ${SERIAL_BASE})"
 certutil -N -d "sql:${NSSDIR}" -f "${PWFILE}"
 
-log "Generating CA (sigul-ca, RSA 2048, ${CA_VALIDITY_MONTHS} months)"
+log "Generating CA (sigul-ca, RSA ${KEY_SIZE}, ${CA_VALIDITY_MONTHS} months)"
 certutil -S -d "sql:${NSSDIR}" -f "${PWFILE}" -z "${NOISE}" \
     -n sigul-ca -s "CN=Sigul CA ${INTERNAL_FQDN}" \
-    -x -t "CT,C,C" -g 2048 -Z SHA256 -v "${CA_VALIDITY_MONTHS}" \
+    -x -t "CT,C,C" -g "${KEY_SIZE}" -Z SHA256 -v "${CA_VALIDITY_MONTHS}" \
     -m "${SERIAL_BASE}" \
     --keyUsage certSigning,crlSigning -2 <<'EOF'
 y
@@ -659,7 +662,7 @@ issue_leaf() {
     log "Issuing ${1} (CN=${2}; SAN=${3}; serial=${4})"
     certutil -S -d "sql:${NSSDIR}" -f "${PWFILE}" -z "${NOISE}" \
         -n "${1}" -s "CN=${2}" -c sigul-ca \
-        -t "u,u,u" -g 2048 -Z SHA256 -v "${CERT_VALIDITY_MONTHS}" \
+        -t "u,u,u" -g "${KEY_SIZE}" -Z SHA256 -v "${CERT_VALIDITY_MONTHS}" \
         -m "${4}" \
         --keyUsage digitalSignature,keyEncipherment \
         --extKeyUsage serverAuth,clientAuth \
@@ -694,7 +697,8 @@ else
         log "Issuing client certificate (CN=${client}; serial=${serial})"
         certutil -S -d "sql:${NSSDIR}" -f "${PWFILE}" -z "${NOISE}" \
             -n sigul-client-cert -s "CN=${client}" -c sigul-ca \
-            -t "u,u,u" -g 2048 -Z SHA256 -v "${CERT_VALIDITY_MONTHS}" \
+            -t "u,u,u" -g "${KEY_SIZE}" -Z SHA256 \
+            -v "${CERT_VALIDITY_MONTHS}" \
             -m "${serial}" \
             --keyUsage digitalSignature,keyEncipherment \
             --extKeyUsage clientAuth

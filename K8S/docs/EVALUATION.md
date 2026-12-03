@@ -88,7 +88,7 @@ Consequences for Kubernetes:
 - Single private CA (`sigul-ca`), generated with `certutil` inside the
   bridge's NSS database by the one-shot `cert-init` container. The CA
   private key never leaves that NSS DB.
-- Leaf certs for bridge/server/client: RSA 2048, SHA-256,
+- Leaf certs for bridge/server/client: RSA 4096, SHA-256,
   `CN=${FQDN}` + one DNS SAN, EKU `serverAuth,clientAuth` (everything
   does mutual TLS), default 10-year validity.
 - Distribution: public CA cert + PKCS#12 bundles (server/client) are

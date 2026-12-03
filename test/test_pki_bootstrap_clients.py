@@ -14,8 +14,9 @@
 #
 # Each published client.p12 is then imported the way nss-init.sh does
 # and checked: its nickname, its CN, a clientAuth-only extended key
-# usage, a serial no other certificate shares, and that it validates
-# as an SSL client against the published CA.
+# usage, a serial no other certificate shares, that it validates as an
+# SSL client against the published CA, and that it and the CA carry
+# RSA keys of KEY_BITS.
 #
 # Needs bash, certutil and pk12util; run inside the sigul bridge
 # image, which the bootstrap Job also uses:
@@ -59,6 +60,8 @@ SHARED = "sigul-client-p12"
 CA_PUBLIC = "sigul-ca-public"
 PASSWORDS = "sigul-passwords"
 MARKER = "sigul-pki-bootstrapped"
+# The RSA key size pki-bootstrap.sh gives the CA and every certificate.
+KEY_BITS = "4096"
 # How the script refuses an auto run whose client set changed.
 IDENTITY_CHANGED = "differ from those the completed"
 FIXED_SECRETS = [
@@ -218,6 +221,12 @@ class Release:
         return log.read_text() if log.exists() else ""
 
 
+def modulus_bits(listing: str) -> int:
+    """The RSA modulus size, in bits, in certutil -L output."""
+    block = re.search(r"Modulus:\n((?:[ \t]+[0-9a-f:]+\n)+)", listing)
+    return 4 * len(re.findall(r"[0-9a-f]", block.group(1))) if block else 0
+
+
 def inspect_bundle(release: Release, secret: str, tag: str) -> dict[str, str]:
     """Import a published client.p12 as nss-init.sh does and describe it."""
     db = release.root / f"nss-{tag}"
@@ -263,6 +272,7 @@ def inspect_bundle(release: Release, secret: str, tag: str) -> dict[str, str]:
         str(p12pw),
     )
     listing = nss("certutil", "-L", "-d", f"sql:{db}", "-n", "sigul-client-cert")
+    ca_listing = nss("certutil", "-L", "-d", f"sql:{db}", "-n", "sigul-ca")
     verify = nss(
         "certutil",
         "-V",
@@ -281,6 +291,8 @@ def inspect_bundle(release: Release, secret: str, tag: str) -> dict[str, str]:
         "client_auth": str("TLS Web Client Authentication" in listing),
         "server_auth": str("TLS Web Server Authentication" in listing),
         "verify": verify.strip(),
+        "key_bits": str(modulus_bits(listing)),
+        "ca_key_bits": str(modulus_bits(ca_listing)),
     }
 
 
@@ -324,6 +336,11 @@ def test_per_client_issuance(tmp: Path) -> None:
             f"{client}'s certificate validates as an SSL client against the CA",
             "certificate is valid" in info["verify"],
             info["verify"].splitlines()[-1] if info["verify"] else "no output",
+        )
+        check(
+            f"{client}'s certificate and its CA carry {KEY_BITS}-bit RSA keys",
+            info["key_bits"] == KEY_BITS and info["ca_key_bits"] == KEY_BITS,
+            f"certificate {info['key_bits']}, CA {info['ca_key_bits']}",
         )
     check(
         "every client certificate has its own serial",
@@ -418,6 +435,11 @@ def test_shared_default(tmp: Path) -> None:
         "the shared certificate keeps its server and client usages",
         info.get("client_auth") == "True" and info.get("server_auth") == "True",
         f"clientAuth {info.get('client_auth')}, serverAuth {info.get('server_auth')}",
+    )
+    check(
+        f"the shared certificate and its CA carry {KEY_BITS}-bit RSA keys",
+        info.get("key_bits") == KEY_BITS and info.get("ca_key_bits") == KEY_BITS,
+        f"certificate {info.get('key_bits')}, CA {info.get('ca_key_bits')}",
     )
 
     # A marker written before pki.clients existed has no

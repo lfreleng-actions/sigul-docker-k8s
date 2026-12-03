@@ -45,9 +45,9 @@ database-path: /var/lib/sigul/server/server.sqlite
 gnupg-home: /var/lib/sigul/server/gnupg
 
 # Key generation parameters
-# Production: RSA 2048-bit signing keys
+# RSA 4096-bit signing keys
 gnupg-key-type: RSA
-gnupg-key-length: 2048
+gnupg-key-length: 4096
 gnupg-key-usage: sign
 
 # Passphrase generation
