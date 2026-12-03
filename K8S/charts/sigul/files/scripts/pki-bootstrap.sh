@@ -28,8 +28,10 @@
 #   CA_VALIDITY_MONTHS, CERT_VALIDITY_MONTHS,
 #   SECRET_CA_PUBLIC, SECRET_BRIDGE_P12, SECRET_SERVER_P12,
 #   SECRET_CLIENT_P12, SECRET_PASSWORDS, SECRET_ADMIN, SECRET_MARKER,
-#   LOCK_LEASE, LOCK_DURATION_SECONDS, POD_NAME,
-#   BRIDGE_DEPLOYMENT, SERVER_STATEFULSET
+#   LOCK_LEASE, LOCK_DURATION_SECONDS, POD_NAME
+#
+# With pki.forceRestartWorkloads, the restart targets:
+#   BRIDGE_DEPLOYMENT, SERVER_POD, ADMIN_TOOLBOX_DEPLOYMENT (optional)
 #
 # Per-client certificates (pki.clients) replace SECRET_CLIENT_P12 with:
 #   PKI_CLIENTS               space-separated Sigul user names, one
@@ -293,14 +295,24 @@ pki_secret_ok() {
 # operator, and is picked up again by the next run.
 #
 # Automated restarts are opt-in (pki.forceRestartWorkloads grants the
-# required workload-patch RBAC); the default is a manual, operator-
-# driven rollout using the operator's own identity.
+# required RBAC); the default is a manual, operator-driven rollout
+# using the operator's own identity.
+#
+# The bridge goes first, then the server. The server pod is deleted
+# rather than restarted through its StatefulSet: under
+# podManagementPolicy: OrderedReady the controller never replaces a
+# pod that is not Ready, and a server holding the old trust domain
+# cannot become Ready against a rotated bridge (#213). The pod is
+# recreated on the new Secrets whatever state it was in, and keeps
+# dialling the bridge until the new one is Ready.
 perform_rotation_restart() {
     if [ -z "${BRIDGE_DEPLOYMENT:-}" ]; then
         log "rotation: MANUAL ACTION REQUIRED - restart every component"
-        log "so nothing keeps the old trust domain, e.g.:"
+        log "so nothing keeps the old trust domain, bridge first, e.g.:"
         log "  kubectl -n <namespace> rollout restart deployment -l app.kubernetes.io/instance=<release>"
-        log "  kubectl -n <namespace> rollout restart statefulset -l app.kubernetes.io/instance=<release>"
+        log "  kubectl -n <namespace> delete pod -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=server"
+        log "(delete the server pod: a rollout restart of its StatefulSet"
+        log "never replaces a server pod that is not Ready)"
         log "then clear the outstanding obligation:"
         log "  kubectl -n <namespace> patch secret ${SECRET_MARKER} --type merge -p '{\"stringData\":{\"rotation-required\":\"false\"}}'"
         log "(automation available via pki.forceRestartWorkloads=true)"
@@ -309,7 +321,7 @@ perform_rotation_restart() {
 
     log "rotation: triggering coordinated bridge/server restart"
     "${PUBLISH[@]}" restart deployment "${BRIDGE_DEPLOYMENT}"
-    "${PUBLISH[@]}" restart statefulset "${SERVER_STATEFULSET}"
+    "${PUBLISH[@]}" delete-pod "${SERVER_POD}"
     if [ -n "${ADMIN_TOOLBOX_DEPLOYMENT:-}" ]; then
         # Not tolerated: the toolbox caches the client NSS database in
         # an emptyDir too, so skipping it leaves a component on the
@@ -703,8 +715,8 @@ scrub_scratch
 # PKI_MODE: an interrupted rotation recovered under auto owes the same
 # restart.
 # Automated restarts are opt-in (pki.forceRestartWorkloads grants the
-# required workload-patch RBAC); the default is a manual, operator-
-# driven rollout using the operator's own identity.
+# required RBAC); the default is a manual, operator-driven rollout
+# using the operator's own identity.
 if [ "${RESTART_AFTER_RUN}" = "true" ]; then
     perform_rotation_restart
 fi

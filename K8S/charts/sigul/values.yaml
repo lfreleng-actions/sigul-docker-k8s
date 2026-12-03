@@ -92,12 +92,13 @@ pki:
   mode: auto
   # Automatic coordinated rollout after force-mode regeneration.
   # Default OFF (least privilege): enabling grants the bootstrap
-  # ServiceAccount patch on the named workloads, which amounts to
-  # pod-template modification power - a compromised bootstrap pod
-  # could then alter the server pod spec. When disabled, force-mode
-  # rotation logs the manual rollout commands instead (see README
-  # runbook); force is an operator-driven action, so the operator
-  # performs the restarts with their own identity.
+  # ServiceAccount patch on the bridge and toolbox Deployments, which
+  # amounts to pod-template modification power, and delete on the
+  # server's one pod - a compromised bootstrap pod could then alter
+  # the bridge pod spec or restart the server. When disabled,
+  # force-mode rotation logs the manual rollout commands instead (see
+  # README runbook); force is an operator-driven action, so the
+  # operator performs the restarts with their own identity.
   forceRestartWorkloads: false
   caValidityMonths: 120
   certValidityMonths: 24
@@ -354,6 +355,6 @@ serviceAccounts:
     # so only the Job gets a token. A caller-supplied account should
     # do the same, and carry no permissions beyond the Role in
     # templates/pki-bootstrap-job.yaml - which widens from the
-    # Secrets and Lease to include workload patch when
-    # pki.forceRestartWorkloads is enabled.
+    # Secrets and Lease to include Deployment patch and server pod
+    # delete when pki.forceRestartWorkloads is enabled.
     name: ""

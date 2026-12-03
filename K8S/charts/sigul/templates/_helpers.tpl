@@ -240,6 +240,8 @@ sigul-server.{{ include "sigul.bridge.internalFQDN" . }}
      coordinated restarts). */}}
 {{- define "sigul.bridge.deploymentName" -}}{{ include "sigul.fullname" . }}-bridge{{- end -}}
 {{- define "sigul.server.statefulSetName" -}}{{ include "sigul.fullname" . }}-server{{- end -}}
+{{/* The server's one pod: the StatefulSet has a single replica. */}}
+{{- define "sigul.server.podName" -}}{{ include "sigul.server.statefulSetName" . }}-0{{- end -}}
 {{- define "sigul.toolbox.deploymentName" -}}{{ include "sigul.fullname" . }}-admin-toolbox{{- end -}}
 
 {{/* Bootstrap ServiceAccount: generated name, or a caller-supplied

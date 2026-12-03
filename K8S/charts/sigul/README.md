@@ -86,11 +86,27 @@ templates as comments):
   (`rotation-required`) and cleared only once the rollout has
   actually been triggered, so it survives an interrupted run, a
   failed rollout, or a manual one the operator has not performed yet;
-  a later sync picks it up. By default the rollout is **manual** (the
-  Job logs the commands, including the patch that clears the flag);
-  set `pki.forceRestartWorkloads: true` to automate it, accepting
-  that the bootstrap ServiceAccount then holds workload patch
-  (= pod-template modification) RBAC. The admin credential is not
+  a later sync picks it up. By default the rollout is **manual**: the
+  Job logs the commands, including the patch that clears the flag.
+  Restart the bridge first, then **delete** the server pod rather
+  than `kubectl rollout restart` its StatefulSet:
+
+  ```sh
+  kubectl -n <namespace> rollout restart deployment \
+    -l app.kubernetes.io/instance=<release>
+  kubectl -n <namespace> delete pod \
+    -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=server
+  ```
+
+  The StatefulSet's `podManagementPolicy: OrderedReady` never
+  replaces a pod that is not Ready, and a server still holding the
+  old trust domain never becomes Ready against a rotated bridge (see
+  [Troubleshooting](#troubleshooting)). A deleted pod is recreated on
+  the new Secrets whatever its state. Set
+  `pki.forceRestartWorkloads: true` to automate the same sequence,
+  accepting that the bootstrap ServiceAccount then holds patch on the
+  bridge and toolbox Deployments (= pod-template modification) and
+  delete on the server's one pod. The admin credential is not
   rotated - it lives in a separate Secret because the server database
   retains the original hash.
 - Secret verification checks the **key contract**, not just that the
@@ -497,7 +513,11 @@ Keys, users and grants live on the server's volume and are untouched.
    `pki.mode: force`, and sync. Either set
    `pki.forceRestartWorkloads: true` or perform the coordinated
    restart the Job logs - every component must restart onto the new
-   trust domain.
+   trust domain. The same sync replaces the server pod, which may
+   start on the old Secrets before the Job publishes the new ones, so
+   restart the bridge first and then delete the server pod, as in
+   [Status](#status); a `rollout restart` of the StatefulSet does not
+   replace a server pod that is not Ready.
 3. Set `pki.mode` back to `auto` once the Job has completed, so a
    later sync does not rotate again.
 4. Create the Sigul user for any name that does not have one yet, from
@@ -1294,6 +1314,36 @@ keys still on the filesystem. If the YAML saved in step 2 names
 recorded in step 2 — or confirm the driver was deployed with
 `deleteAccessPointRootDir=true`. EBS and the local drivers do erase
 their storage on delete.
+
+## Troubleshooting
+
+### Server never Ready after a rotation
+
+**Symptom:** after `pki.mode: force`, or adopting `pki.clients`, the
+server pod stays `0/1` Ready, `helm upgrade --wait` times out on
+`StatefulSet/<release>-server`, and the server's log repeats
+`SEC_ERROR_BAD_SIGNATURE: Peer's certificate has an invalid
+signature` on every connection to the bridge. The StatefulSet's
+`currentRevision` differs from its `updateRevision`, and the server
+pod predates the bootstrap Job's run.
+
+**Cause:** the server pod imported the old trust domain at start,
+and the bridge has since restarted onto the new one. The server's
+NSS database is built only by its init containers, so restarting the
+container in place changes nothing, and under
+`podManagementPolicy: OrderedReady` the StatefulSet controller does
+not replace a pod that is not Ready.
+
+**Remedy:** delete the server pod; the StatefulSet recreates it on
+the published Secrets:
+
+```sh
+kubectl -n <namespace> delete pod <release>-server-0
+```
+
+With `pki.forceRestartWorkloads: true` the bootstrap Job does this
+itself. Clear `rotation-required` on the marker afterwards if the
+Job's manual instructions asked you to.
 
 ## Quick validation
 

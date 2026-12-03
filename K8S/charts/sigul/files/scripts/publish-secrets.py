@@ -29,9 +29,12 @@ Usage:
         -> create or replace Secret NAME (replace carries the
            current resourceVersion for optimistic concurrency;
            --if-absent leaves an existing Secret untouched)
-    publish-secrets.py restart {deployment|statefulset} NAME
+    publish-secrets.py restart deployment NAME
         -> patch the workload's pod template annotations to trigger
            a rolling restart (kubectl rollout restart equivalent)
+    publish-secrets.py delete-pod NAME
+        -> delete pod NAME so its controller recreates it, Ready or
+           not (kubectl delete pod equivalent)
     publish-secrets.py lock NAME --identity ID [--duration SECS]
         -> acquire the named Lease, or exit 1 if another runner
            holds it (compare-and-set; only one caller can win)
@@ -46,6 +49,7 @@ from typing import cast
 
 from k8s_api import (
     apply_secret,
+    delete_pod,
     get_secret_key,
     restart_workload,
     secret_exists,
@@ -115,6 +119,11 @@ def cmd_restart(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_delete_pod(args: argparse.Namespace) -> int:
+    delete_pod(str(args.name))  # pyright: ignore[reportAny]
+    return 0
+
+
 def cmd_lock(args: argparse.Namespace) -> int:
     return acquire_lease(
         str(args.name),  # pyright: ignore[reportAny]
@@ -151,9 +160,12 @@ def main() -> int:
     _ = p_apply.add_argument("--if-absent", action="store_true")
     p_apply.set_defaults(handler=cmd_apply)
     p_restart = sub.add_parser("restart")
-    _ = p_restart.add_argument("kind", choices=["deployment", "statefulset"])
+    _ = p_restart.add_argument("kind", choices=["deployment"])
     _ = p_restart.add_argument("name")
     p_restart.set_defaults(handler=cmd_restart)
+    p_delete_pod = sub.add_parser("delete-pod")
+    _ = p_delete_pod.add_argument("name")
+    p_delete_pod.set_defaults(handler=cmd_delete_pod)
     p_lock = sub.add_parser("lock")
     _ = p_lock.add_argument("name")
     _ = p_lock.add_argument("--identity", required=True)

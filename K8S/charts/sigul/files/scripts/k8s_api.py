@@ -158,7 +158,7 @@ def apply_secret(
 
 
 def restart_workload(kind: str, name: str) -> None:
-    plurals = {"deployment": "deployments", "statefulset": "statefulsets"}
+    plurals = {"deployment": "deployments"}
     plural = plurals[kind]
     base, headers, namespace = api_base()
     now = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -198,3 +198,33 @@ def restart_workload(kind: str, name: str) -> None:
         + f" {namespace}/{name}"
     )
     print(msg, file=sys.stderr)
+
+
+def delete_pod(name: str) -> None:
+    """Delete one pod so its controller recreates it.
+
+    The server's StatefulSet uses podManagementPolicy: OrderedReady,
+    under which the controller will not replace a pod that is not
+    Running and Ready. A rolling restart through the pod template
+    therefore never reaches a server stuck on a superseded trust
+    domain, which can never become Ready (#213). Deleting the pod
+    replaces it whatever its state.
+    """
+    base, headers, namespace = api_base()
+    resp = requests.delete(
+        f"{base}/api/v1/namespaces/{namespace}/pods/{name}",
+        headers=headers,
+        verify=f"{SA_DIR}/ca.crt",
+        timeout=TIMEOUT,
+    )
+    if resp.status_code == 404:
+        # No pod to replace: the StatefulSet has not created it yet,
+        # so it will start on the freshly published PKI anyway.
+        msg = (
+            f"[publish-secrets] pod {namespace}/{name} not found;"
+            + " skipping restart (nothing running on the old PKI)"
+        )
+        print(msg, file=sys.stderr)
+        return
+    resp.raise_for_status()
+    print(f"[publish-secrets] deleted pod {namespace}/{name}", file=sys.stderr)

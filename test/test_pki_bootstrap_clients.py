@@ -80,7 +80,7 @@ args = sys.argv[1:]
 with open(os.path.join(store, "calls.log"), "a") as log:
     log.write(" ".join(args) + "\n")
 cmd = args[0]
-if cmd in ("lock", "unlock", "restart"):
+if cmd in ("lock", "unlock", "restart", "delete-pod"):
     sys.exit(0)
 path = os.path.join(store, args[1] + ".json")
 data = None
@@ -182,7 +182,7 @@ class Release:
             "LOCK_LEASE": "sigul-pki-bootstrap",
             "POD_NAME": "pki-bootstrap-test",
             "BRIDGE_DEPLOYMENT": "sigul-bridge",
-            "SERVER_STATEFULSET": "sigul-server",
+            "SERVER_POD": "sigul-server-0",
         }
         if clients is None:
             env["SECRET_CLIENT_P12"] = SHARED
@@ -355,6 +355,7 @@ def test_per_client_issuance(tmp: Path) -> None:
         and IDENTITY_CHANGED in grown.stderr,
         f"exit {grown.returncode}",
     )
+    calls_before = len(release.calls().splitlines())
     rotated = release.run(" ".join(added), PKI_MODE="force")
     check(
         "pki.mode=force issues the added client's certificate",
@@ -362,6 +363,18 @@ def test_per_client_issuance(tmp: Path) -> None:
         and inspect_bundle(release, f"{PREFIX}late-joiner-p12", "late")["subject"]
         == "CN=late-joiner",
         f"exit {rotated.returncode}",
+    )
+    # A rolling restart of the server's StatefulSet never replaces a
+    # pod that is not Ready (#213), so the server pod is deleted.
+    restarts = [
+        c
+        for c in release.calls().splitlines()[calls_before:]
+        if c.split()[0] in ("restart", "delete-pod")
+    ]
+    check(
+        "a rotation restarts the bridge, then deletes the server pod",
+        restarts == ["restart deployment sigul-bridge", "delete-pod sigul-server-0"],
+        f"calls {restarts}",
     )
 
     # Removing late-joiner leaves its protected Secret populated with

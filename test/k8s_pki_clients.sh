@@ -37,6 +37,11 @@
 # after the extended public key is imported into the server's keyring,
 # the key signs again. The wait overlaps the checks in between.
 #
+# Last, it proves that a rotation replaces a server pod that is not
+# Ready (#213): with the server held unready on the old trust domain,
+# a forced rotation's restart still replaces it, and the new pod
+# becomes Ready against the rotated bridge.
+#
 # The Compose stack the other integration tests use has no PKI
 # bootstrap Job, so this runs the chart's own.
 #
@@ -1049,6 +1054,90 @@ else
 fi
 expect_cn_rejection "${CANARY}'s deleted bundle claiming admin" \
     "${ADMIN_PASSWORD}" "${CANARY_CONF}" -u admin list-users
+
+### Rotating while the server is unready (#213) ######################
+
+# A server pod holding the old trust domain never becomes Ready against
+# a rotated bridge, and under OrderedReady its StatefulSet replaces no
+# pod that is not Ready, so a restart through the pod template never
+# reaches it. Hold the server unready on the old trust domain - the
+# bridge scaled to zero - rotate, then bring the bridge back on the new
+# one: the bootstrap's restart has to replace the server pod anyway.
+#
+# The rotation reruns this release's last bootstrap Job under
+# pki.mode=force: a helm upgrade would scale the bridge straight back
+# up, before the Job publishes, and decide the order by timing.
+log "rotating the trust domain while the server is unready"
+OLD_SERVER_UID="$(kube get pod "${SERVER_POD}" -o jsonpath='{.metadata.uid}')"
+BRIDGE="$(newest deployment bridge)"
+kube scale "${BRIDGE}" --replicas=0 >/dev/null
+kube wait --for=delete pod \
+    -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=bridge" \
+    --timeout=2m >/dev/null 2>&1 || true
+if kube wait --for=condition=Ready=false "pod/${SERVER_POD}" --timeout=2m >/dev/null; then
+    pass "the server is unready, on the old trust domain, without its bridge"
+else
+    fail "the server is unready, on the old trust domain, without its bridge"
+fi
+
+ROTATION_JOB="${FULLNAME}-pki-rotate-unready"
+kube get "$(newest job pki-bootstrap)" -o json | python3 -c '
+import json, sys
+job = json.load(sys.stdin)
+# The Job controller sets these; a new Job takes its own.
+generated = ("controller-uid", "job-name")
+def own(labels):
+    return {k: v for k, v in labels.items() if not k.endswith(generated)}
+spec = job["spec"]
+spec.pop("selector", None)
+spec["template"]["metadata"]["labels"] = own(spec["template"]["metadata"]["labels"])
+for container in spec["template"]["spec"]["containers"]:
+    for env in container.get("env", []):
+        if env["name"] == "PKI_MODE":
+            env["value"] = "force"
+json.dump({
+    "apiVersion": "batch/v1",
+    "kind": "Job",
+    "metadata": {"name": sys.argv[1], "labels": own(job["metadata"]["labels"])},
+    "spec": spec,
+}, sys.stdout)
+' "${ROTATION_JOB}" | kube create -f - >/dev/null
+if kube wait --for=condition=Complete "job/${ROTATION_JOB}" --timeout=5m >/dev/null; then
+    pass "the forced rotation completes with the server unready"
+else
+    fail "the forced rotation completes with the server unready"
+fi
+kube scale "${BRIDGE}" --replicas=1 >/dev/null
+
+# Replaced, and Ready: only a server on the new trust domain can hold
+# an established connection to the rotated bridge.
+server_state() {
+    kube get pod "${SERVER_POD}" \
+        -o jsonpath='{.metadata.uid} {.status.conditions[?(@.type=="Ready")].status}' \
+        2>/dev/null || true
+}
+replaced=false
+deadline=$((SECONDS + 300))
+while [ "${SECONDS}" -lt "${deadline}" ]; do
+    read -r uid ready <<< "$(server_state)" || true
+    if [ -n "${uid:-}" ] && [ "${uid}" != "${OLD_SERVER_UID}" ] \
+            && [ "${ready:-}" = "True" ]; then
+        replaced=true
+        break
+    fi
+    sleep 5
+done
+if ${replaced}; then
+    pass "the unready server pod is replaced and becomes Ready on the new trust domain"
+    wait_for_release
+    if printf '%s\0' "${ADMIN_PASSWORD}" | sigul_as "${ADMIN_CONF}" list-users >/dev/null; then
+        pass "after the rotation the toolbox runs list-users through the bridge"
+    else
+        fail "after the rotation the toolbox runs list-users through the bridge"
+    fi
+else
+    fail "the unready server pod is replaced and becomes Ready on the new trust domain: $(server_state), was ${OLD_SERVER_UID}"
+fi
 
 echo
 if [ "${#FAILED[@]}" -gt 0 ]; then
