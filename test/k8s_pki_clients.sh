@@ -42,6 +42,11 @@
 # a forced rotation's restart still replaces it, and the new pod
 # becomes Ready against the rotated bridge.
 #
+# The rotation that adopts pki.clients also adopts pki.retainCAKey
+# (#215): the CA key Secret holds ca.p12 and its password, the marker
+# records the key as kept, and no pod in the namespace references the
+# Secret.
+#
 # The Compose stack the other integration tests use has no PKI
 # bootstrap Job, so this runs the chart's own.
 #
@@ -364,10 +369,11 @@ fi
 
 ### Adopt per-client certificates (README runbook) ###################
 
-log "adopting pki.clients with pki.mode=force and strict checking"
+log "adopting pki.clients and pki.retainCAKey with pki.mode=force and strict checking"
 "${HELM[@]}" upgrade "${RELEASE}" "${CHART}" "${BASE_VALUES[@]}" \
     --set "pki.mode=force" \
     --set "pki.forceRestartWorkloads=true" \
+    --set "pki.retainCAKey=true" \
     --set "server.lenientUsernameCheck=no" \
     --set "pki.clients[0].name=admin" \
     --set "pki.clients[1].name=${CANARY}" \
@@ -383,6 +389,39 @@ for client in admin "${CANARY}" "${OTHER}"; do
         fail "${FULLNAME}-client-${client}-p12 is published"
     fi
 done
+
+### The kept CA key ##################################################
+
+CA_KEY_SECRET="${FULLNAME}-ca-key"
+if [ -n "$(kube get secret "${CA_KEY_SECRET}" -o jsonpath='{.data.ca\.p12}')" ] \
+        && [ -n "$(kube get secret "${CA_KEY_SECRET}" -o jsonpath='{.data.ca-p12-password}')" ]; then
+    pass "${CA_KEY_SECRET} holds ca.p12 and ca-p12-password"
+else
+    fail "${CA_KEY_SECRET} holds ca.p12 and ca-p12-password"
+fi
+if [ "$(secret_value "${FULLNAME}-pki-complete" ca-key-retained)" = true ]; then
+    pass "the marker records ca-key-retained=true"
+else
+    fail "the marker records ca-key-retained=true"
+fi
+# Every Secret name any pod spec carries: volumes (plain and
+# projected), env and envFrom, in every container kind.
+PODS_JSON="$(kube get pods -o json)"
+REFERENCED="$(jq -r '
+    .items[].spec
+    | (.volumes // [] | .[]
+        | (.secret.secretName // empty),
+          (.projected.sources // [] | .[] | .secret.name // empty)),
+      ((.containers // []) + (.initContainers // []) + (.ephemeralContainers // [])
+        | .[]
+        | (.env // [] | .[] | .valueFrom.secretKeyRef.name // empty),
+          (.envFrom // [] | .[] | .secretRef.name // empty))' \
+    <<<"${PODS_JSON}" | sort -u)"
+if [ -n "${REFERENCED}" ] && ! grep -qxF "${CA_KEY_SECRET}" <<<"${REFERENCED}"; then
+    pass "no pod references ${CA_KEY_SECRET}"
+else
+    fail "no pod references ${CA_KEY_SECRET}: ${REFERENCED//$'\n'/ }"
+fi
 
 ### Users, a key and grants, from the toolbox ########################
 

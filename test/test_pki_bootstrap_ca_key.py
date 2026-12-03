@@ -79,10 +79,6 @@ WRAPPED = [
     "tr",
 ]
 
-# Expected to fail until the bootstrap keeps the CA key (#215). While
-# set, the run passes only when a check fails, and a full pass fails
-# it, so the marker cannot outlive the change that makes them pass.
-EXPECTED_FAIL = True
 
 FAILURES: list[str] = []
 
@@ -463,12 +459,6 @@ def main() -> int:
         test_failed_run(Path(tmp))
         test_rejected_inputs(Path(tmp))
     print()
-    if EXPECTED_FAIL:
-        if FAILURES:
-            print(f"{len(FAILURES)} failed, as expected until #215 lands")
-            return 0
-        print("UNEXPECTED PASS: remove EXPECTED_FAIL")
-        return 1
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")
         return 1

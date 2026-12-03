@@ -38,6 +38,13 @@
 #                             certificate (CN=<name>) each
 #   SECRET_CLIENT_P12_PREFIX  each published to <prefix><name>-p12
 #   ADMIN_USER, LENIENT_USERNAME_CHECK  checked against the list
+#
+# Keeping the CA key (pki.retainCAKey):
+#   RETAIN_CA_KEY             true to export the CA certificate and key
+#                             whenever a trust domain is generated;
+#                             false or unset discards the key
+#   SECRET_CA_KEY             the Secret that receives them (ca.p12,
+#                             ca-p12-password); required when true
 
 set -euo pipefail
 
@@ -177,6 +184,28 @@ which is not a valid Kubernetes DNS-1123 subdomain"
 the admin toolbox authenticates with that client's certificate"
 fi
 
+# ---------------------------------------------------------------------------
+# CA key retention. Validated before the lock, like the client list.
+# With the key discarded the chart passes no Secret name, so derive
+# the one it would use (<release>-ca-key beside <release>-ca-public):
+# it is needed only to say where a key kept by an earlier run still
+# is, which this run's Role cannot reach.
+# ---------------------------------------------------------------------------
+: "${RETAIN_CA_KEY:=false}"
+case "${RETAIN_CA_KEY}" in
+    true)
+        [ -n "${SECRET_CA_KEY:-}" ] \
+            || die "RETAIN_CA_KEY is true but SECRET_CA_KEY not set"
+        ;;
+    false)
+        : "${SECRET_CA_KEY:=${SECRET_CA_PUBLIC:-}}"
+        SECRET_CA_KEY="${SECRET_CA_KEY%-ca-public}-ca-key"
+        ;;
+    *)
+        die "Unknown RETAIN_CA_KEY '${RETAIN_CA_KEY}' (want true|false)"
+        ;;
+esac
+
 # The client identities this run issues, recorded in the marker so a
 # later auto run can tell when pki.clients changed: a Secret retained
 # from an earlier trust domain (a removed client added back, or the
@@ -242,6 +271,9 @@ PKI_SECRETS=(
     "${CLIENT_SECRETS[@]}"
     "${SECRET_PASSWORDS}"
 )
+# A kept CA key is PKI material like the rest: checked for
+# completeness, and counted before anything is regenerated over it.
+[ "${RETAIN_CA_KEY}" != true ] || PKI_SECRETS+=("${SECRET_CA_KEY}")
 
 is_client_secret() {
     local s
@@ -274,6 +306,8 @@ secret_key_args() {
                 --key server-nss-password \
                 --key client-nss-password \
                 --key p12-password ;;
+        "${SECRET_CA_KEY}")
+            printf '%s\n' --key ca.p12 --key ca-p12-password ;;
     esac
 }
 
@@ -356,6 +390,16 @@ ambiguous bootstrap state - inspect the Secret and repair it."
     esac
 fi
 
+# Whether the trust domain the marker records kept its CA key. A
+# marker from before pki.retainCAKey has no such key: its bootstrap
+# discarded the CA key. 'matches' prints nothing, so this reads the
+# marker without adding a key to the printable set.
+MARKER_CA_KEY_RETAINED=false
+if [ "${MARKER_STATE}" != "none" ] \
+        && "${PUBLISH[@]}" matches "${SECRET_MARKER}" ca-key-retained true; then
+    MARKER_CA_KEY_RETAINED=true
+fi
+
 PKI_COMPLETE=0
 PKI_NONEMPTY=0
 PKI_INCOMPLETE=()
@@ -427,6 +471,15 @@ earlier trust domain holds a certificate the current CA did not sign,
 so it cannot be reused. Issuing a different set needs a new trust
 domain: re-run with PKI_MODE=force (pki.mode=force; breaks existing
 client bundles), or restore the previous pki.clients."
+    # Ahead of the completeness check, which would otherwise report
+    # the never-filled CA key Secret as lost material.
+    [ "${RETAIN_CA_KEY}" != true ] || [ "${MARKER_CA_KEY_RETAINED}" = true ] \
+        || die "RETAIN_CA_KEY is true (pki.retainCAKey) but the completed
+bootstrap discarded its CA key: the CA that signed the live
+certificates cannot be recovered, so there is no key to keep. Keeping
+one needs a new trust domain: re-run with PKI_MODE=force
+(pki.mode=force; breaks existing client bundles), or set
+pki.retainCAKey back to false."
     # The marker alone is not proof the material survived: verify
     # every PKI Secret is still populated (an accidentally deleted
     # Secret recreated empty by a sync would otherwise strand newly
@@ -438,6 +491,14 @@ restored after bootstrap. Restore the Secrets from backup, or
 regenerate the entire trust domain with PKI_MODE=force (breaks
 existing client bundles; the only way to add or remove a client)."
     log "Marker Secret '${SECRET_MARKER}' complete and all PKI Secrets verified - already bootstrapped (mode=auto)"
+    if [ "${RETAIN_CA_KEY}" = false ] && [ "${MARKER_CA_KEY_RETAINED}" = true ]; then
+        log "WARNING: pki.retainCAKey is false, but the completed bootstrap"
+        log "kept its CA key, and Secret '${SECRET_CA_KEY}' still holds it."
+        log "This run changes nothing. To discard the key, delete the Secret"
+        log "by hand, then record that on the marker:"
+        log "  kubectl -n <namespace> delete secret ${SECRET_CA_KEY}"
+        log "  kubectl -n <namespace> patch secret ${SECRET_MARKER} --type merge -p '{\"stringData\":{\"ca-key-retained\":\"false\"}}'"
+    fi
     # An obligation left over from an earlier run (a failed automated
     # rollout, or a manual one the operator has not confirmed) is
     # still outstanding: components may be running the superseded
@@ -518,6 +579,15 @@ fi
 
 [ "${PKI_MODE}" != "force" ] || \
     log "PKI_MODE=force - regenerating PKI (existing trust domain is destroyed)"
+
+# Not reachable from here (the Role names the CA key Secret only when
+# the key is kept), so the operator has to discard it.
+if [ "${RETAIN_CA_KEY}" = false ] && [ "${MARKER_CA_KEY_RETAINED}" = true ]; then
+    log "WARNING: the trust domain being replaced kept its CA key, and"
+    log "Secret '${SECRET_CA_KEY}' still holds it; this run, with"
+    log "pki.retainCAKey false, cannot reach it. Delete it by hand:"
+    log "  kubectl -n <namespace> delete secret ${SECRET_CA_KEY}"
+fi
 
 # Claim the marker before publishing anything. If this pod dies
 # part-way through, the next run sees 'in-progress', knows the
@@ -636,10 +706,14 @@ fi
 
 # ---------------------------------------------------------------------------
 # Exports: public certs as PEM, leaf keypairs as PKCS#12.
-# The CA private key is exported to NO artifact - it exists only in
-# this Job's scratch NSS DB and dies with the pod (leaf re-issue means
-# re-running with PKI_MODE=force, or a future dedicated re-issue mode;
-# see EVALUATION.md 4.2 Option B discussion).
+# By default the CA private key is exported to NO artifact - it exists
+# only in this Job's scratch NSS DB and dies with the pod, and leaf
+# re-issue means re-running with PKI_MODE=force. With RETAIN_CA_KEY
+# (pki.retainCAKey) it is also exported, with the CA certificate, to a
+# PKCS#12 under a password of its own, and published to SECRET_CA_KEY
+# alone, which no workload mounts, for a future re-issue mode (see
+# EVALUATION.md 4.2, Option B). Both files stay in the scratch, so
+# scrub_scratch removes them on every exit path.
 # ---------------------------------------------------------------------------
 log "Exporting public certificates"
 certutil -L -d "sql:${NSSDIR}" -n sigul-ca -a > "${OUT}/ca.crt"
@@ -651,6 +725,18 @@ for role in bridge server; do
         -d "sql:${NSSDIR}" -k "${PWFILE}" -w "${P12PWFILE}"
     chmod 600 "${OUT}/${role}.p12"
 done
+
+CA_P12="${WORK}/ca.p12"
+CA_P12PWFILE="${WORK}/.ca-p12-password"
+if [ "${RETAIN_CA_KEY}" = true ]; then
+    log "Exporting the CA key (pki.retainCAKey)"
+    # Written straight to the file: the password never sits in a
+    # command line, and it is not the leaf bundles' p12-password.
+    (umask 077 && genpw > "${CA_P12PWFILE}")
+    pk12util -o "${CA_P12}" -n sigul-ca \
+        -d "sql:${NSSDIR}" -k "${PWFILE}" -w "${CA_P12PWFILE}"
+    chmod 600 "${CA_P12}"
+fi
 
 # ---------------------------------------------------------------------------
 # Publish as Kubernetes Secrets
@@ -686,6 +772,14 @@ fi
     --literal "client-nss-password=${CLIENT_NSS_PASSWORD}" \
     --literal "p12-password=${P12_PASSWORD}"
 
+# --file, never --literal: the key and its password stay off the
+# command line.
+if [ "${RETAIN_CA_KEY}" = true ]; then
+    "${PUBLISH[@]}" apply "${SECRET_CA_KEY}" \
+        --file "ca.p12=${CA_P12}" \
+        --file "ca-p12-password=${CA_P12PWFILE}"
+fi
+
 # The marker is completed with the restart obligation still SET when
 # this run owes one: clearing it here would advertise "nothing to do"
 # while the old NSS databases are still running, and a retry after a
@@ -698,6 +792,7 @@ fi
     --literal "bootstrapped-at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --literal "mode=${PKI_MODE}" \
     --literal "client-identities=${CLIENT_IDENTITIES}" \
+    --literal "ca-key-retained=${RETAIN_CA_KEY}" \
     --literal "external-fqdn=${EXTERNAL_FQDN}" \
     --literal "ca-validity-months=${CA_VALIDITY_MONTHS}" \
     --literal "cert-validity-months=${CERT_VALIDITY_MONTHS}"

@@ -275,7 +275,7 @@ only its own leaf cert (the bridge does not need CA signing capability
 at runtime). Option B is preferred: it decouples cert issuance from
 the bridge pod and makes leaf re-issuance a Job re-run.
 
-> **As implemented, the chart does neither.** The bootstrap Job
+> **As implemented, the chart by default does neither.** The bootstrap Job
 > generates the CA in a memory-backed scratch NSS DB and **discards it
 > with the pod** — the CA private key is exported to no artifact and
 > reaches no Secret and no volume (`files/scripts/pki-bootstrap.sh`).
@@ -291,13 +291,24 @@ the bridge pod and makes leaf re-issuance a Job re-run.
 > a persisted CA key. That is a deliberate trade, not an oversight, and
 > §8 Q4 below has been corrected to match what ships today.
 >
+> **Option B, opt-in.** The first step of Option B now ships as
+> `pki.retainCAKey` (default `false`, which keeps the posture above).
+> Set to `true`, the bootstrap Job exports the CA certificate and key
+> to a PKCS#12 and publishes it, with its own password, to a
+> pre-created `<release>-ca-key` Secret that only the Job's Role names
+> and no pod mounts. Nothing issues from it yet: a re-issue mode is
+> the next step, and until then every certificate change is still a
+> `pki.mode=force` rotation. Adopting it on a bootstrapped release
+> takes one such rotation, since the running CA's key is already gone
+> (chart README, "Keeping the CA key").
+>
 > **Client certificates.** By default the Job issues one shared client
 > certificate, as the table above describes, and the server's lenient
 > username check lets it claim any user. Setting `pki.clients` instead
 > issues one `clientAuth` certificate per Sigul user (`CN=<name>`),
 > each in its own pre-created `<release>-client-<name>-p12` Secret, and
 > requires `server.lenientUsernameCheck: "no"`, so a bundle can act
-> only as its own user. Because the CA key is discarded, the list is
+> only as its own user. Because no mode re-issues from a CA key, the list is
 > fixed at bootstrap like every other certificate: changing it is a
 > `pki.mode=force` rotation (chart README, "Per-client certificates").
 
@@ -589,6 +600,8 @@ narrow to policy decisions (below).
 
    Restoring a cheap rename means adopting §4.2 Option B (persist the
    CA key for a dedicated re-issue Job) and accepting that trade.
+   `pki.retainCAKey` now persists the key; the re-issue Job does not
+   exist yet, so a rename is still a `pki.mode=force` rotation.
 5. **Sigul patch upstreaming** — the double-TLS timing patch is
    load-bearing; is upstreaming feasible so images can eventually track
    stock sigul releases?
