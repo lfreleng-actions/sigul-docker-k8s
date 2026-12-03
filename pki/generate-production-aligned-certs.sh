@@ -24,7 +24,7 @@
 #   COMPONENT - Component type: bridge, server, or client (required)
 #   FQDN - Fully qualified domain name (default: ${COMPONENT}.example.org)
 #   CA_SUBJECT - CA subject (default: CN=Sigul CA)
-#   KEY_SIZE - RSA key size (default: 2048)
+#   KEY_SIZE - RSA key size (default: 4096)
 #   VALIDITY_MONTHS - Certificate validity in months (default: 120)
 #   FORCE_CLEAN_DB - Force clean NSS database before generation (default: false)
 #   DEBUG - Enable debug output (default: false)
@@ -109,7 +109,7 @@ setup_configuration() {
     # Set FQDN based on component if not provided
     FQDN="${FQDN:-sigul-${COMPONENT}.example.org}"
     CA_SUBJECT="${CA_SUBJECT:-CN=Sigul CA}"
-    KEY_SIZE="${KEY_SIZE:-2048}"
+    KEY_SIZE="${KEY_SIZE:-4096}"
     VALIDITY_MONTHS="${VALIDITY_MONTHS:-120}"
     FORCE_CLEAN_DB="${FORCE_CLEAN_DB:-false}"
     CA_NICKNAME="sigul-ca"

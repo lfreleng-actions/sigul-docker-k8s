@@ -57,7 +57,7 @@ database-path: /var/lib/sigul/server/server.sqlite
 [gnupg]
 gnupg-home: /var/lib/sigul/server/gnupg
 gnupg-key-type: RSA
-gnupg-key-length: 2048
+gnupg-key-length: 4096
 gnupg-key-usage: sign
 passphrase-length: 64
 

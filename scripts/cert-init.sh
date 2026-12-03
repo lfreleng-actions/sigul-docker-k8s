@@ -70,7 +70,7 @@ readonly SERVER_CERT_NICKNAME="sigul-server-cert"
 readonly CLIENT_CERT_NICKNAME="sigul-client-cert"
 
 # Certificate generation parameters
-readonly KEY_SIZE=2048
+readonly KEY_SIZE=4096
 readonly CA_SERIAL=1
 readonly CERT_SERIAL_BRIDGE=2
 readonly CERT_SERIAL_SERVER=3
