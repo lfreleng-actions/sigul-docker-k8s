@@ -44,6 +44,10 @@
 #     brings /tmp's total over the file's size is not taken for the
 #     whole file: the upload's end is the time its own file is whole
 #
+# They also play the rotation with the server unready (#213): the
+# last bootstrap Job to copy, and a server pod replaced once the copy
+# is created.
+#
 # The stand-ins also play the expiring key the script signs with
 # (#203): its gpg listing, a signing subkey that lasts EXPIRING_LIFETIME
 # seconds, the server's refusal and log line once it has expired, and
@@ -169,7 +173,12 @@ while [ $# -gt 0 ]; do
 done
 set -- "${args[@]}"
 case "$1" in
-    create | apply | label | wait | rollout) exit 0 ;;
+    create)
+        # The rotation Job the script creates from the last one: the
+        # server pod is replaced once it exists.
+        [ "$2" != -f ] || cat > "${STUB_STATE}/rotation-job"
+        exit 0 ;;
+    apply | label | wait | rollout | scale) exit 0 ;;
 esac
 if [ -n "${STUB_BROKEN:-}" ]; then
     echo "error: the server is unreachable" >&2
@@ -325,12 +334,27 @@ case "$1 $2" in
     "get pod")
         case "$3" in
             -l) pod_of "$4" ;;
-            sigul-server-0) printf 'server 5\n' ;;
+            sigul-server-0)
+                case "$5" in
+                    *.metadata.uid*Ready*)
+                        if [ -e "${STUB_STATE}/rotation-job" ]; then
+                            echo "new-uid True"
+                        else
+                            echo "old-uid False"
+                        fi ;;
+                    *.metadata.uid*) echo old-uid ;;
+                    *) printf 'server 5\n' ;;
+                esac ;;
             sigul-bridge-abc) printf 'nss-init 0\nbridge 0\nhealth 0\n' ;;
             *) printf 'main 0\n' ;;
         esac ;;
     "get job" | "get deployment" | "get statefulset")
         echo "$2.apps/sigul-${4##*component=}" ;;
+    "get job.apps/"*)
+        echo '{"metadata": {"labels": {"job-name": "x"}},' \
+            '"spec": {"selector": {}, "template": {"metadata":' \
+            '{"labels": {"controller-uid": "x"}}, "spec": {"containers":' \
+            '[{"env": [{"name": "PKI_MODE", "value": "auto"}]}]}}}}' ;;
     "get secret") printf c2VjcmV0 ;;
     "get events") echo "Liveness probe failed" ;;
     "get statefulset,deployment,job") echo "kind: List" ;;

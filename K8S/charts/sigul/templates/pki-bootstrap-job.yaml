@@ -117,8 +117,8 @@ rules:
       - {{ include "sigul.lease.bootstrapLock" . }}
   {{- if .Values.pki.forceRestartWorkloads }}
   # OPT-IN (pki.forceRestartWorkloads): force-mode regeneration
-  # triggers a coordinated rolling restart. Note patch on a workload
-  # is pod-template modification power - keep disabled unless the
+  # triggers a coordinated restart. Note patch on a workload is
+  # pod-template modification power - keep disabled unless the
   # convenience outweighs least-privilege for this token (default
   # path: operator performs the rollout manually, see README).
   - apiGroups: ["apps"]
@@ -127,11 +127,16 @@ rules:
     resourceNames:
       - {{ include "sigul.bridge.deploymentName" . }}
       - {{ include "sigul.toolbox.deploymentName" . }}
-  - apiGroups: ["apps"]
-    resources: ["statefulsets"]
-    verbs: ["get", "patch"]
+  # The server is restarted by deleting its one pod, not by patching
+  # its StatefulSet: under OrderedReady the controller never replaces
+  # a pod that is not Ready, which a server left on the old trust
+  # domain never becomes (#213). Delete on that pod alone, by name;
+  # no get, list or create on pods, and nothing on the StatefulSet.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
     resourceNames:
-      - {{ include "sigul.server.statefulSetName" . }}
+      - {{ include "sigul.server.podName" . }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -214,10 +219,10 @@ spec:
       # grants a token. The bound Role is get/patch on the named
       # Secrets plus the one Lease - and, when
       # pki.forceRestartWorkloads is enabled, get/patch on the named
-      # Deployments and StatefulSet as well. That last grant is
-      # pod-template modification power on this release's workloads,
-      # so the token this line mounts is materially more capable
-      # under that option than under the default.
+      # Deployments and delete on the server's one pod as well. The
+      # patch is pod-template modification power on the bridge and
+      # toolbox, so the token this line mounts is materially more
+      # capable under that option than under the default.
       #
       # With create=false the chart owns neither. The caller's
       # account supplies whatever RBAC it already carries, and this
@@ -339,8 +344,8 @@ spec:
             {{- if .Values.pki.forceRestartWorkloads }}
             - name: BRIDGE_DEPLOYMENT
               value: {{ include "sigul.bridge.deploymentName" . | quote }}
-            - name: SERVER_STATEFULSET
-              value: {{ include "sigul.server.statefulSetName" . | quote }}
+            - name: SERVER_POD
+              value: {{ include "sigul.server.podName" . | quote }}
             {{- if .Values.adminToolbox.enabled }}
             - name: ADMIN_TOOLBOX_DEPLOYMENT
               value: {{ include "sigul.toolbox.deploymentName" . | quote }}

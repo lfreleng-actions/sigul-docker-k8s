@@ -16,6 +16,9 @@
 #     make-bundle.sh with the template it renders, and key-expiry.sh
 #   - the default render keeps the single shared client Secret
 #   - invalid client lists fail the render with a clear message
+#   - beyond the Secrets and the lock, the Role holds exactly the
+#     restart grants pki.forceRestartWorkloads needs, and none without
+#     it; the server is restarted by deleting its one pod (#213)
 #
 # Needs helm and PyYAML on the host:
 #   python3 test/test_chart_pki_clients.py
@@ -225,6 +228,82 @@ def test_default_render() -> None:
     )
 
 
+def other_rules(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    role = find(docs, "Role", "-pki-bootstrap")
+    return [
+        r
+        for r in role["rules"]
+        if not {"secrets", "leases"} & set(r.get("resources", []))
+    ]
+
+
+def test_restart_rbac() -> None:
+    lease_rules = [
+        r
+        for r in find(render(), "Role", "-pki-bootstrap")["rules"]
+        if "leases" in r.get("resources", [])
+    ]
+    check(
+        "the Role's Lease rules are create, and get/patch on the lock",
+        lease_rules
+        == [
+            {
+                "apiGroups": ["coordination.k8s.io"],
+                "resources": ["leases"],
+                "verbs": ["create"],
+            },
+            {
+                "apiGroups": ["coordination.k8s.io"],
+                "resources": ["leases"],
+                "verbs": ["get", "patch"],
+                "resourceNames": [f"{RELEASE}-pki-lock"],
+            },
+        ],
+        f"rules {lease_rules}",
+    )
+    manual = other_rules(render("--set", "adminToolbox.enabled=true"))
+    check(
+        "without pki.forceRestartWorkloads the Role touches no workload or pod",
+        manual == [],
+        f"rules {manual}",
+    )
+    docs = render(
+        "--set",
+        "adminToolbox.enabled=true",
+        "--set",
+        "pki.forceRestartWorkloads=true",
+    )
+    wanted = [
+        {
+            "apiGroups": ["apps"],
+            "resources": ["deployments"],
+            "verbs": ["get", "patch"],
+            "resourceNames": [f"{RELEASE}-bridge", f"{RELEASE}-admin-toolbox"],
+        },
+        {
+            "apiGroups": [""],
+            "resources": ["pods"],
+            "verbs": ["delete"],
+            "resourceNames": [f"{RELEASE}-server-0"],
+        },
+    ]
+    automated = other_rules(docs)
+    check(
+        "pki.forceRestartWorkloads grants Deployment patch and the server "
+        + "pod's delete, and nothing else",
+        automated == wanted,
+        f"rules {automated}",
+    )
+    env = job_env(docs)
+    check(
+        "the Job is told the server pod to delete, not its StatefulSet",
+        env.get("SERVER_POD") == f"{RELEASE}-server-0"
+        and env.get("BRIDGE_DEPLOYMENT") == f"{RELEASE}-bridge"
+        and "SERVER_STATEFULSET" not in env,
+        f"SERVER_POD={env.get('SERVER_POD')!r}",
+    )
+
+
 def test_rejected_values() -> None:
     cases = [
         (
@@ -288,6 +367,7 @@ def main() -> int:
     print()
     test_per_client_render()
     test_default_render()
+    test_restart_rbac()
     test_rejected_values()
     print()
     if FAILURES:
