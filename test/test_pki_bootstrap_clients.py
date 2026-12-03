@@ -92,6 +92,9 @@ if cmd == "exists":
     ok = bool(data) and all(data.get(k) for k in keys)
     sys.exit(0 if ok else 1)
 if cmd == "matches":
+    # STUB_UNREADABLE=<secret>:<key> stands in for an API failure.
+    if os.environ.get("STUB_UNREADABLE") == args[1] + ":" + args[2]:
+        sys.exit(3)
     ok = bool(data) and args[2] in data and (
         base64.b64decode(data[args[2]]).decode() == args[3])
     sys.exit(0 if ok else 1)

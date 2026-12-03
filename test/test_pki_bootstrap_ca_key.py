@@ -19,7 +19,10 @@
 #   - with the value off nothing touches <release>-ca-key, and the
 #     marker records ca-key-retained=false
 #   - under auto, a completed bootstrap that kept its key is a no-op,
-#     and one whose ca-key Secret was emptied is refused
+#     and one whose ca-key Secret was emptied is refused, as is a run
+#     that cannot read the marker's ca-key-retained, which
+#     publish-secrets.py matches reports with an exit status of its own,
+#     also when the value it reads does not decode
 #   - under auto with the value on, a completed bootstrap that
 #     discarded its key, by its marker's ca-key-retained=false or by a
 #     marker from before that key, succeeds: it warns that the key
@@ -86,20 +89,6 @@ WRAPPED = [
 ]
 
 MARKERS = ("a marker that says false", "a marker from before the value")
-
-# Expected to fail until auto keeps a release that discarded its key
-# running with the value on (#218). The run passes only while each of
-# these fails and every other check passes, so the list cannot outlive
-# the change that makes them pass.
-EXPECTED_FAIL = {
-    f"auto with the value on over {marker} {what}"
-    for marker in MARKERS
-    for what in (
-        "succeeds",
-        "warns, naming pki.mode=force and the opt-out",
-        f"does not report {CA_KEY} as lost",
-    )
-}
 
 FAILURES: list[str] = []
 
@@ -361,6 +350,20 @@ def test_retained(tmp: Path) -> None:
             and CA_KEY in stderr,
             f"exit {refused.returncode}",
         )
+    # A marker read that fails must not be taken for "not kept", which
+    # would leave the emptied Secret out of the completeness check.
+    _ = (release.store / f"{CA_KEY}.json").write_text("{}")
+    unread = run(
+        release, wrapped, STUB_UNREADABLE=f"{MARKER}:ca-key-retained", **RETAIN
+    )
+    stderr = " ".join(unread.stderr.split())
+    check(
+        "auto that cannot read ca-key-retained is refused",
+        unread.returncode != 0
+        and "Could not read 'ca-key-retained'" in stderr
+        and "already bootstrapped" not in unread.stdout,
+        f"exit {unread.returncode}",
+    )
     _ = (release.store / f"{CA_KEY}.json").write_text(json.dumps(kept))
 
     rotated = run(release, wrapped, PKI_MODE="force", **DISCARD)
@@ -490,6 +493,82 @@ def test_rejected_inputs(tmp: Path) -> None:
         )
 
 
+def test_matches_unreadable(tmp: Path) -> None:
+    # With no API server to ask, publish-secrets.py matches must not
+    # answer 1, which callers read as "differs".
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(tmp)}
+    done = subprocess.run(
+        [
+            "python3",
+            str(SCRIPTS / "publish-secrets.py"),
+            "matches",
+            MARKER,
+            "ca-key-retained",
+            "true",
+        ],
+        env=env,
+        cwd=SCRIPTS,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    check(
+        "publish-secrets.py matches exits 3 when it cannot read the Secret",
+        done.returncode == 3 and "cannot read Secret" in done.stderr,
+        f"exit {done.returncode}",
+    )
+    # A Secret the API server returns, but whose value does not decode,
+    # is no answer either: valid Secret data that is not UTF-8, and data
+    # that is not base64 at all.
+    for label, encoded in (("non-UTF-8", "/w=="), ("non-base64", "a")):
+        done = subprocess.run(
+            [
+                "python3",
+                "-c",
+                MATCHES_AGAINST_STUB_API,
+                json.dumps({"ca-key-retained": encoded}),
+                MARKER,
+                "ca-key-retained",
+                "true",
+            ],
+            env=env,
+            cwd=SCRIPTS,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check(
+            f"publish-secrets.py matches exits 3 on a {label} value",
+            done.returncode == 3 and "cannot read Secret" in done.stderr,
+            f"exit {done.returncode}: {done.stderr.strip()[-200:]}",
+        )
+
+
+# Runs publish-secrets.py matches with k8s_api.get_secret answering 200
+# and the data map given as JSON in argv[1].
+MATCHES_AGAINST_STUB_API = """
+import json, runpy, sys
+import k8s_api
+
+data = json.loads(sys.argv[1])
+
+
+class Response:
+    status_code = 200
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return {"data": data}
+
+
+k8s_api.get_secret = lambda name: Response()
+sys.argv = ["publish-secrets.py", "matches"] + sys.argv[2:]
+runpy.run_path("publish-secrets.py", run_name="__main__")
+"""
+
+
 def main() -> int:
     print("PKI bootstrap CA key retention tests")
     print(f"script: {SCRIPTS / 'pki-bootstrap.sh'}")
@@ -499,16 +578,8 @@ def main() -> int:
         test_discarded(Path(tmp))
         test_failed_run(Path(tmp))
         test_rejected_inputs(Path(tmp))
+        test_matches_unreadable(Path(tmp))
     print()
-    unexpected = [f for f in FAILURES if f not in EXPECTED_FAIL]
-    passing = sorted(EXPECTED_FAIL - set(FAILURES))
-    if unexpected or passing:
-        print(f"{len(unexpected)} FAILED: {unexpected}")
-        print(f"{len(passing)} UNEXPECTED PASS (remove from EXPECTED_FAIL): {passing}")
-        return 1
-    if EXPECTED_FAIL:
-        print(f"{len(EXPECTED_FAIL)} failed, as expected until #218 lands")
-        return 0
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")
         return 1

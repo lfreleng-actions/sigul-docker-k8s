@@ -59,20 +59,6 @@ DISCARD = ["--set", "pki.retainCAKey=false"]
 # The Job's settings for a kept key; absent, it discards the key.
 CA_KEY_ENV = ("RETAIN_CA_KEY", "SECRET_CA_KEY")
 
-# Expected to fail until the chart keeps the CA key by default (#218).
-# The run passes only while each of these fails and every other check
-# passes, so the list cannot outlive the change that makes them pass.
-EXPECTED_FAIL = {
-    f"{case}: {what}"
-    for case in ("default", "default, every option")
-    for what in (
-        f"{CA_KEY} is pre-created empty",
-        f"{CA_KEY} is protected like the other PKI Secrets",
-        f"only the Role's Secrets rule names {CA_KEY}",
-        "the Job is given the value and the Secret's name",
-    )
-} | {"default: renders exactly as pki.retainCAKey=true"}
-
 FAILURES: list[str] = []
 
 
@@ -303,15 +289,6 @@ def main() -> int:
     test_discarded_render()
     test_rejected_values()
     print()
-    unexpected = [f for f in FAILURES if f not in EXPECTED_FAIL]
-    passing = sorted(EXPECTED_FAIL - set(FAILURES))
-    if unexpected or passing:
-        print(f"{len(unexpected)} FAILED: {unexpected}")
-        print(f"{len(passing)} UNEXPECTED PASS (remove from EXPECTED_FAIL): {passing}")
-        return 1
-    if EXPECTED_FAIL:
-        print(f"{len(EXPECTED_FAIL)} failed, as expected until #218 lands")
-        return 0
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")
         return 1

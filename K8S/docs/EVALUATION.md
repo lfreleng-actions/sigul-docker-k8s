@@ -275,10 +275,11 @@ only its own leaf cert (the bridge does not need CA signing capability
 at runtime). Option B is preferred: it decouples cert issuance from
 the bridge pod and makes leaf re-issuance a Job re-run.
 
-> **As implemented, the chart by default does neither.** The bootstrap Job
-> generates the CA in a memory-backed scratch NSS DB and **discards it
-> with the pod** — the CA private key is exported to no artifact and
-> reaches no Secret and no volume (`files/scripts/pki-bootstrap.sh`).
+> **As first implemented, the chart did neither.** The bootstrap Job
+> generated the CA in a memory-backed scratch NSS DB and **discarded it
+> with the pod** — the CA private key was exported to no artifact and
+> reached no Secret and no volume (`files/scripts/pki-bootstrap.sh`).
+> `pki.retainCAKey: false` still does exactly that.
 >
 > That is a stronger posture than either option above: there is no
 > persisted CA key to steal, and no Secret whose compromise would let
@@ -287,20 +288,21 @@ the bridge pod and makes leaf re-issuance a Job re-run.
 > the bridge SANs — means `pki.mode=force`, which regenerates the whole
 > trust domain and invalidates every client bundle already issued.
 >
-> Adopting Option B later would restore leaf re-issue, at the price of
-> a persisted CA key. That is a deliberate trade, not an oversight, and
+> Adopting Option B restores leaf re-issue, at the price of a
+> persisted CA key. That is a deliberate trade, not an oversight, and
 > §8 Q4 below has been corrected to match what ships today.
 >
-> **Option B, opt-in.** The first step of Option B now ships as
-> `pki.retainCAKey` (default `false`, which keeps the posture above).
-> Set to `true`, the bootstrap Job exports the CA certificate and key
-> to a PKCS#12 and publishes it, with its own password, to a
-> pre-created `<release>-ca-key` Secret that only the Job's Role names
-> and no pod mounts. Nothing issues from it yet: a re-issue mode is
+> **Option B, by default.** The first step of Option B ships as
+> `pki.retainCAKey`, which defaults to `true`: the bootstrap Job
+> exports the CA certificate and key to a PKCS#12 and publishes it,
+> with its own password, to a pre-created `<release>-ca-key` Secret
+> that only the Job's Role names and no pod mounts. `false` keeps the
+> posture above. Nothing issues from the key yet: a re-issue mode is
 > the next step, and until then every certificate change is still a
-> `pki.mode=force` rotation. Adopting it on a bootstrapped release
-> takes one such rotation, since the running CA's key is already gone
-> (chart README, "Keeping the CA key").
+> `pki.mode=force` rotation. A release bootstrapped before the key was
+> kept by default upgrades unchanged: its CA's key is already gone, so
+> the Job warns and keeps running it as before, and its next such
+> rotation keeps the key (chart README, "Keeping the CA key").
 >
 > **Client certificates.** By default the Job issues one shared client
 > certificate, as the table above describes, and the server's lenient
