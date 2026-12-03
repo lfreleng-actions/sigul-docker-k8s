@@ -1352,13 +1352,15 @@ helm lint .
 helm template sigul . --namespace opensearch-sigul
 ```
 
-The per-client certificate and large-file limit tests, from the
-repository root:
+The per-client certificate, CA key and large-file limit tests, from
+the repository root:
 
 ```sh
 python3 test/test_chart_pki_clients.py      # helm + PyYAML
+python3 test/test_chart_pki_ca_key.py       # helm + PyYAML
 python3 test/test_chart_large_file_limits.py  # helm + PyYAML
 python3 test/test_pki_bootstrap_clients.py  # certutil + pk12util
+python3 test/test_pki_bootstrap_ca_key.py   # certutil + pk12util
 python3 test/test_make_bundle.py            # certutil, gpg, xz + jq
 python3 test/test_key_expiry.py             # gpg + GNU date
 python3 test/test_k8s_pki_diagnostics.py    # bash; the kind test's diagnostics

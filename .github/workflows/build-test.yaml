@@ -1854,6 +1854,9 @@ jobs:
             || python3 -m pip install --user --quiet pyyaml
           helm lint K8S/charts/sigul
           python3 test/test_chart_pki_clients.py
+          # Keeping the CA key (#215): the Secret, its Role grant, and
+          # no pod that mounts or reads it.
+          python3 test/test_chart_pki_ca_key.py
           # The large-file limits (#156): both reach the server as
           # plain decimal integers from --set and from a values file,
           # and a value that is not a positive integer fails.
@@ -1909,6 +1912,19 @@ jobs:
             --entrypoint python3 \
             bridge-linux-amd64-image:test \
             /test/test_pki_bootstrap_clients.py
+
+      - name: 'Test the PKI bootstrap keeping the CA key'
+        shell: bash
+        run: |
+          # The kept key must import and issue a certificate the
+          # published CA accepts, with the bridge image's NSS tools.
+          docker run --rm \
+            --user 1000:1000 \
+            -v "${PWD}/test:/test:ro" \
+            -v "${PWD}/K8S/charts/sigul/files/scripts:/chart-scripts:ro" \
+            --entrypoint python3 \
+            bridge-linux-amd64-image:test \
+            /test/test_pki_bootstrap_ca_key.py
 
       - name: 'Test the client bundle builder'
         shell: bash
