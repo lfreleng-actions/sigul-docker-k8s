@@ -21,7 +21,12 @@
 #   - under auto, a completed bootstrap that kept its key is a no-op,
 #     and one whose ca-key Secret was emptied is refused
 #   - under auto with the value on, a completed bootstrap that
-#     discarded its key is refused, naming pki.mode=force
+#     discarded its key, by its marker's ca-key-retained=false or by a
+#     marker from before that key, succeeds: it warns that the key
+#     cannot be recovered and will be kept from the next rotation,
+#     naming pki.mode=force and pki.retainCAKey: false, writes nothing,
+#     and does not report the never-filled <release>-ca-key as lost
+#     (#218)
 #   - under auto with the value off, a completed bootstrap that kept its
 #     key succeeds, warns and writes nothing
 #   - the scratch directory holds no ca.p12 or password file after a
@@ -40,6 +45,7 @@
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -79,6 +85,21 @@ WRAPPED = [
     "tr",
 ]
 
+MARKERS = ("a marker that says false", "a marker from before the value")
+
+# Expected to fail until auto keeps a release that discarded its key
+# running with the value on (#218). The run passes only while each of
+# these fails and every other check passes, so the list cannot outlive
+# the change that makes them pass.
+EXPECTED_FAIL = {
+    f"auto with the value on over {marker} {what}"
+    for marker in MARKERS
+    for what in (
+        "succeeds",
+        "warns, naming pki.mode=force and the opt-out",
+        f"does not report {CA_KEY} as lost",
+    )
+}
 
 FAILURES: list[str] = []
 
@@ -376,24 +397,44 @@ def test_discarded(tmp: Path) -> None:
         f"ca-key-retained={marker_says(release)!r}",
     )
 
+    # The chart pre-creates the Secret, empty, once the value is on.
     release.create(CA_KEY)
-    for label in ("a marker that says false", "a marker from before the value"):
+    for label in MARKERS:
         if "before" in label:
             marker = release.data(MARKER)
             _ = marker.pop("ca-key-retained", None)
             _ = (release.store / f"{MARKER}.json").write_text(json.dumps(marker))
+        recorded = release.data(MARKER)
         before = release.calls()
-        refused = run(release, wrapped, **RETAIN)
+        kept = run(release, wrapped, **RETAIN)
+        # The message wraps, so match it with its whitespace collapsed.
+        said = " ".join((kept.stdout + kept.stderr).split())
         check(
-            f"auto with the value on over {label} is refused",
-            refused.returncode != 0
-            and "pki.mode=force" in refused.stderr
-            and "discarded" in refused.stderr,
-            f"exit {refused.returncode}",
+            f"auto with the value on over {label} succeeds",
+            kept.returncode == 0 and "already bootstrapped" in kept.stdout,
+            f"exit {kept.returncode}" + (f"\n{kept.stderr}" if kept.returncode else ""),
         )
         check(
-            f"the refusal over {label} writes nothing",
-            not writes(new_calls(release, before)),
+            f"auto with the value on over {label} warns, naming pki.mode=force and the opt-out",
+            "WARNING" in said
+            and "cannot be recovered" in said
+            and "pki.mode=force" in said
+            and "pki.retainCAKey: false" in said,
+            "warned" if "WARNING" in said else "no warning",
+        )
+        counted = re.search(r"PKI Secrets (\d+)/(\d+) complete", said)
+        check(
+            f"auto with the value on over {label} does not report {CA_KEY} as lost",
+            "missing required keys" not in said
+            and counted is not None
+            and counted[1] == counted[2],
+            counted[0] if counted else said[:160],
+        )
+        check(
+            f"the run over {label} writes nothing",
+            not writes(new_calls(release, before))
+            and not release.data(CA_KEY)
+            and release.data(MARKER) == recorded,
             f"writes {writes(new_calls(release, before))}",
         )
 
@@ -459,6 +500,15 @@ def main() -> int:
         test_failed_run(Path(tmp))
         test_rejected_inputs(Path(tmp))
     print()
+    unexpected = [f for f in FAILURES if f not in EXPECTED_FAIL]
+    passing = sorted(EXPECTED_FAIL - set(FAILURES))
+    if unexpected or passing:
+        print(f"{len(unexpected)} FAILED: {unexpected}")
+        print(f"{len(passing)} UNEXPECTED PASS (remove from EXPECTED_FAIL): {passing}")
+        return 1
+    if EXPECTED_FAIL:
+        print(f"{len(EXPECTED_FAIL)} failed, as expected until #218 lands")
+        return 0
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")
         return 1

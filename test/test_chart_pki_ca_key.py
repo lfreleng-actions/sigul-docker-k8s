@@ -2,16 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 The Linux Foundation
 #
-# Render tests for keeping the CA key (pki.retainCAKey, #215).
+# Render tests for keeping the CA key (pki.retainCAKey, #215), which
+# is the default (#218).
 #
 # Renders K8S/charts/sigul with helm and checks:
-#   - by default no <release>-ca-key Secret is created, the bootstrap
-#     Role does not name it, nothing in the render mentions it, and
-#     the Job is not told to keep the key
-#   - with pki.retainCAKey=true the Secret is pre-created empty with
-#     the protections the other PKI Secrets carry, the Role's Secrets
-#     rule names it and no other rule does, and the Job is given the
-#     value and the Secret's name
+#   - with no value set, and with pki.retainCAKey=true, the
+#     <release>-ca-key Secret is pre-created empty with the protections
+#     the other PKI Secrets carry, the Role's Secrets rule names it and
+#     no other rule does, and the Job is given the value and the
+#     Secret's name; the default renders exactly as the value set true
+#   - with pki.retainCAKey=false no such Secret is created, the
+#     bootstrap Role does not name it, nothing in the render mentions
+#     it, and the Job is not told to keep the key; the render differs
+#     from the kept-key one by those alone
 #   - no pod spec in the render mounts the Secret or reads it through
 #     env or envFrom, with every optional workload enabled
 #   - a value that is not a boolean fails the render, naming it
@@ -25,6 +28,7 @@
 #
 # Rendered manifests are untyped YAML by nature.
 
+import copy
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -51,7 +55,23 @@ EVERYTHING = [
     "pki.clients[1].name=opensearch-canary",
 ]
 RETAIN = ["--set", "pki.retainCAKey=true"]
+DISCARD = ["--set", "pki.retainCAKey=false"]
+# The Job's settings for a kept key; absent, it discards the key.
+CA_KEY_ENV = ("RETAIN_CA_KEY", "SECRET_CA_KEY")
 
+# Expected to fail until the chart keeps the CA key by default (#218).
+# The run passes only while each of these fails and every other check
+# passes, so the list cannot outlive the change that makes them pass.
+EXPECTED_FAIL = {
+    f"{case}: {what}"
+    for case in ("default", "default, every option")
+    for what in (
+        f"{CA_KEY} is pre-created empty",
+        f"{CA_KEY} is protected like the other PKI Secrets",
+        f"only the Role's Secrets rule names {CA_KEY}",
+        "the Job is given the value and the Secret's name",
+    )
+} | {"default: renders exactly as pki.retainCAKey=true"}
 
 FAILURES: list[str] = []
 
@@ -130,8 +150,32 @@ def secret_references(spec: dict[str, Any]) -> set[str]:
     return names
 
 
-def test_default_render() -> None:
-    for label, args in (("default", []), ("every option", EVERYTHING)):
+def without_ca_key(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The render with the CA key Secret, its Role grant and the Job's settings taken out."""
+    kept: list[dict[str, Any]] = []
+    for doc in copy.deepcopy(docs):
+        if doc["kind"] == "Secret" and doc["metadata"]["name"] == CA_KEY:
+            continue
+        for rule in doc.get("rules", []) if doc["kind"] == "Role" else []:
+            if "resourceNames" in rule:
+                rule["resourceNames"] = [
+                    n for n in rule["resourceNames"] if n != CA_KEY
+                ]
+        for spec in pod_specs(doc):
+            for container in spec["containers"]:
+                if "env" in container:
+                    container["env"] = [
+                        e for e in container["env"] if e["name"] not in CA_KEY_ENV
+                    ]
+        kept.append(doc)
+    return kept
+
+
+def test_discarded_render() -> None:
+    for label, args in (
+        ("opted out", DISCARD),
+        ("opted out, every option", DISCARD + EVERYTHING),
+    ):
         text, docs = render(*args)
         check(
             f"{label}: no {CA_KEY} Secret is created",
@@ -146,21 +190,31 @@ def test_default_render() -> None:
         env = job_env(docs)
         check(
             f"{label}: the Job is not told to keep the CA key",
-            env.get("RETAIN_CA_KEY", "false") == "false" and "SECRET_CA_KEY" not in env,
+            not any(name in env for name in CA_KEY_ENV),
             f"RETAIN_CA_KEY={env.get('RETAIN_CA_KEY')!r}, "
             + f"SECRET_CA_KEY={env.get('SECRET_CA_KEY')!r}",
         )
-    explicit, _ = render("--set", "pki.retainCAKey=false")
-    default, _ = render()
-    check(
-        "pki.retainCAKey=false renders exactly as the default",
-        explicit == default,
-        "identical" if explicit == default else "differs",
-    )
+    for label, args in (("", []), (", every option", EVERYTHING)):
+        _, off = render(*DISCARD, *args)
+        _, on = render(*RETAIN, *args)
+        check(
+            f"opted out{label}: differs from the kept-key render by the CA key alone",
+            off == without_ca_key(on),
+            "match" if off == without_ca_key(on) else "differs",
+        )
 
 
 def test_retained_render() -> None:
+    explicit, _ = render(*RETAIN)
+    default, _ = render()
+    check(
+        "default: renders exactly as pki.retainCAKey=true",
+        explicit == default,
+        "identical" if explicit == default else "differs",
+    )
     for label, args in (
+        ("default", []),
+        ("default, every option", EVERYTHING),
         ("retained", RETAIN),
         ("retained, every option", RETAIN + EVERYTHING),
     ):
@@ -245,14 +299,23 @@ def main() -> int:
     print("Chart render tests for keeping the CA key")
     print(f"chart: {CHART}")
     print()
-    test_default_render()
     test_retained_render()
+    test_discarded_render()
     test_rejected_values()
     print()
+    unexpected = [f for f in FAILURES if f not in EXPECTED_FAIL]
+    passing = sorted(EXPECTED_FAIL - set(FAILURES))
+    if unexpected or passing:
+        print(f"{len(unexpected)} FAILED: {unexpected}")
+        print(f"{len(passing)} UNEXPECTED PASS (remove from EXPECTED_FAIL): {passing}")
+        return 1
+    if EXPECTED_FAIL:
+        print(f"{len(EXPECTED_FAIL)} failed, as expected until #218 lands")
+        return 0
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")
         return 1
-    print("pki.retainCAKey keeps the CA key in a Secret no pod reads")
+    print("the chart keeps the CA key, by default, in a Secret no pod reads")
     return 0
 
 
