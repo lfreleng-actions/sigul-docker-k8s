@@ -133,6 +133,8 @@ base64 < "${passphrase}" > "${out}/sigul-credentials.b64"
 JQ = """#!/bin/bash
 case "$2" in
     .password) cat "$3" ;;
+    # The Secrets the pods reference, which leave out the CA key's.
+    *secretKeyRef*) printf 'sigul-ca-public\\nsigul-passwords\\n' ;;
     *) echo eA== ;;
 esac
 """
@@ -355,7 +357,13 @@ case "$1 $2" in
             '"spec": {"selector": {}, "template": {"metadata":' \
             '{"labels": {"controller-uid": "x"}}, "spec": {"containers":' \
             '[{"env": [{"name": "PKI_MODE", "value": "auto"}]}]}}}}' ;;
-    "get secret") printf c2VjcmV0 ;;
+    "get secret")
+        # The marker's ca-key-retained says true (#215); every other
+        # value is "secret".
+        case "$*" in
+            *ca-key-retained*) printf dHJ1ZQ== ;;
+            *) printf c2VjcmV0 ;;
+        esac ;;
     "get events") echo "Liveness probe failed" ;;
     "get statefulset,deployment,job") echo "kind: List" ;;
     "describe pods") echo "describe $4" ;;

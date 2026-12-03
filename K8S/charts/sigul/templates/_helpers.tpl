@@ -153,6 +153,18 @@ sigul-server.{{ include "sigul.bridge.internalFQDN" . }}
 {{- define "sigul.secret.admin" -}}{{ include "sigul.fullname" . }}-admin{{- end -}}
 {{- define "sigul.secret.marker" -}}{{ include "sigul.fullname" . }}-pki-complete{{- end -}}
 {{- define "sigul.lease.bootstrapLock" -}}{{ include "sigul.fullname" . }}-pki-lock{{- end -}}
+{{- define "sigul.secret.caKey" -}}{{ include "sigul.fullname" . }}-ca-key{{- end -}}
+
+{{/* pki.retainCAKey, validated at render time: "true" or "false".
+     Only a boolean is accepted, so a quoted "false" cannot turn
+     into a kept key, or a quoted "true" into a discarded one. */}}
+{{- define "sigul.pki.retainCAKey" -}}
+{{- $value := .Values.pki.retainCAKey -}}
+{{- if not (kindIs "bool" $value) -}}
+{{- fail (printf "pki.retainCAKey must be true or false (a boolean), got %q (%s)" (toString $value) (kindOf $value)) -}}
+{{- end -}}
+{{- $value -}}
+{{- end -}}
 
 {{/* Per-client PKCS#12 Secret name prefix; the full name is
      <prefix><client name>-p12. Kept in one place because the

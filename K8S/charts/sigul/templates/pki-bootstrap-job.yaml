@@ -92,6 +92,11 @@ rules:
       - {{ include "sigul.secret.passwords" . }}
       - {{ include "sigul.secret.admin" . }}
       - {{ include "sigul.secret.marker" . }}
+      {{- if eq (include "sigul.pki.retainCAKey" .) "true" }}
+      # pki.retainCAKey: the CA private key, readable by this Job's
+      # token and by nothing else the chart creates.
+      - {{ include "sigul.secret.caKey" . }}
+      {{- end }}
   # Mutual exclusion between concurrent bootstrap runners.
   #
   # "create" is required even though templates/lease.yaml pre-creates
@@ -314,6 +319,14 @@ spec:
               value: {{ include "sigul.secret.admin" . | quote }}
             - name: SECRET_MARKER
               value: {{ include "sigul.secret.marker" . | quote }}
+            {{- if eq (include "sigul.pki.retainCAKey" .) "true" }}
+            # pki.retainCAKey: export the CA key to this Secret. Absent,
+            # the script discards the key as it always has.
+            - name: RETAIN_CA_KEY
+              value: "true"
+            - name: SECRET_CA_KEY
+              value: {{ include "sigul.secret.caKey" . | quote }}
+            {{- end }}
             - name: LOCK_LEASE
               value: {{ include "sigul.lease.bootstrapLock" . | quote }}
             - name: LOCK_DURATION_SECONDS

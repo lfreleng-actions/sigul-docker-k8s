@@ -170,7 +170,8 @@ templates as comments):
 - **PKI bootstrap Job** (Argo sync-wave -1): generates CA + component
   certs with `certutil` (Sigul's native mechanics, unchanged) in a
   memory-backed scratch dir, publishes Secrets via the API, then
-  discards the CA private key with the pod. Idempotent via a marker
+  discards the CA private key with the pod (unless
+  `pki.retainCAKey`). Idempotent via a marker
   Secret (`pki.mode: auto|force|skip`). Issues either one shared
   client certificate or, with `pki.clients`, one `clientAuth`
   certificate per Sigul user (`CN=<name>`), each in its own Secret.
@@ -199,11 +200,14 @@ Produced by the bootstrap Job, consumed by workloads:
 | `<release>-client-<name>-p12` | `client.p12` | toolbox; bundles (2) |
 | `<release>-passwords` | NSS + P12 passwords (PKI-coupled) | all |
 | `<release>-admin` | `admin-password` (created once) | server, toolbox |
+| `<release>-ca-key` | `ca.p12`, `ca-p12-password` | none (3) |
 | `<release>-pki-complete` | `state` + metadata | Job idempotency marker |
 
 (1) Only when `pki.clients` is empty. (2) One Secret per `pki.clients`
 entry; the toolbox mounts the `server.adminUser` entry's Secret, and
-each other entry's Secret backs that client's bundle.
+each other entry's Secret backs that client's bundle. (3) Only when
+`pki.retainCAKey` is true; only the bootstrap Job's Role names it, and
+no pod mounts it. See [Keeping the CA key](#keeping-the-ca-key).
 
 The chart pre-creates every Secret in this table that the values
 select, empty and with the same protections (`helm.sh/resource-policy:
@@ -501,9 +505,11 @@ access with that user's own bundle instead.
 
 ### Adopting `pki.clients` on an existing installation
 
-The CA private key does not survive a bootstrap, so the list is fixed
-at bootstrap: adopting it, like any change to it, regenerates the
-whole trust domain and invalidates every client bundle issued so far.
+The CA private key does not survive a bootstrap, and even a key kept
+with [`pki.retainCAKey`](#keeping-the-ca-key) has no re-issue mode to
+use it yet, so the list is fixed at bootstrap: adopting it, like any
+change to it, regenerates the whole trust domain and invalidates every
+client bundle issued so far.
 Keys, users and grants live on the server's volume and are untouched.
 
 1. Under Argo CD, add each `<release>-client-<name>-p12` to the
@@ -559,6 +565,79 @@ printf '%s\0' "$SIGUL_ADMIN_PASSWORD" \
 Its certificate still validates, but under strict checking it can
 only claim its own user, which no longer exists, so the bundle can do
 nothing. Remove the entry at the next planned rotation.
+
+## Keeping the CA key
+
+By default the bootstrap Job discards the CA private key with its pod,
+so no leaf certificate can ever be issued again without regenerating
+the whole trust domain (`pki.mode: force`), which invalidates every
+client bundle. Setting `pki.retainCAKey: true` keeps it instead:
+
+```yaml
+pki:
+  retainCAKey: true
+```
+
+The chart then pre-creates `<release>-ca-key`, empty and protected
+like the other PKI Secrets, and adds it to the bootstrap Role's
+`resourceNames`. Whenever the Job generates a trust domain it exports
+the CA certificate and key to a PKCS#12 under a random password of its
+own, and publishes both to that Secret:
+
+| Key | Content |
+| --- | --- |
+| `ca.p12` | the `sigul-ca` certificate and private key |
+| `ca-p12-password` | the PKCS#12 password |
+
+The marker records `ca-key-retained` with the choice the generating
+run made. The value must be a boolean: `true` or `false`, unquoted.
+
+**This step does not yet re-issue anything.** It stores the key so
+that a later re-issue mode can add a client or replace a leaf
+certificate without a full rotation (EVALUATION.md 4.2, Option B).
+Until that exists, changing `pki.clients` or `pki.externalFQDN` still
+needs `pki.mode: force`.
+
+**Who can read it.** No pod mounts or reads the Secret; the bootstrap
+Job's Role is the only chart RBAC that names it. But anyone who can
+read Secrets in the namespace can read it, and with it sign a client
+certificate the bridge and server accept. Turn this on only where
+namespace Secret access is limited to the people who may already
+read the other PKI Secrets, and keep the toolbox and CI identities
+out of that group.
+
+**Backups are yours.** The chart does not back the Secret up. Losing
+it returns the release to the default: a full rotation for any
+certificate change. A backup of it is a backup of the CA.
+
+**Adopting on an installation that has bootstrapped.** The key of the
+running trust domain is gone, so there is nothing to keep. With the
+value on, an `auto` run over a marker that does not record a kept key
+refuses, naming `pki.mode=force`. Adopt it with one rotation, as in
+[Adopting `pki.clients`](#adopting-pkiclients-on-an-existing-installation):
+set `pki.retainCAKey: true` and `pki.mode: force`, sync, restart every
+component onto the new trust domain, set `pki.mode` back to `auto`,
+and hand every client its new bundle. Both changes can share the one
+rotation.
+
+**Turning it off.** Setting the value back to `false` stops the chart
+naming the Secret, so the Job can no longer reach it, but the Secret
+and its key stay in the cluster, protected from deletion like the
+others. An `auto` run warns about it on every sync until it is gone.
+Delete it by hand, and record that on the marker:
+
+```sh
+kubectl -n <namespace> delete secret <release>-ca-key
+kubectl -n <namespace> patch secret <release>-pki-complete \
+  --type merge -p '{"stringData":{"ca-key-retained":"false"}}'
+```
+
+A `force` run with the value off warns the same way: the Secret then
+holds the superseded CA's key, which nothing trusts any more.
+
+**Argo CD:** an Application that lists the PKI Secrets by name in
+`ignoreDifferences` must add `<release>-ca-key` before setting the
+value; the example in `K8S/argocd/` ignores `/data` on every Secret.
 
 ## Producing the CI client bundle
 
@@ -1352,13 +1431,15 @@ helm lint .
 helm template sigul . --namespace opensearch-sigul
 ```
 
-The per-client certificate and large-file limit tests, from the
-repository root:
+The per-client certificate, CA key and large-file limit tests, from
+the repository root:
 
 ```sh
 python3 test/test_chart_pki_clients.py      # helm + PyYAML
+python3 test/test_chart_pki_ca_key.py       # helm + PyYAML
 python3 test/test_chart_large_file_limits.py  # helm + PyYAML
 python3 test/test_pki_bootstrap_clients.py  # certutil + pk12util
+python3 test/test_pki_bootstrap_ca_key.py   # certutil + pk12util
 python3 test/test_make_bundle.py            # certutil, gpg, xz + jq
 python3 test/test_key_expiry.py             # gpg + GNU date
 python3 test/test_k8s_pki_diagnostics.py    # bash; the kind test's diagnostics
