@@ -180,7 +180,11 @@ case "$1" in
         # server pod is replaced once it exists.
         [ "$2" != -f ] || cat > "${STUB_STATE}/rotation-job"
         exit 0 ;;
-    apply | label | wait | rollout | scale) exit 0 ;;
+    apply)
+        # Read the manifest piped in, as the real apply -f - does.
+        [ "$2" != -f ] || cat > /dev/null
+        exit 0 ;;
+    label | wait | rollout | scale) exit 0 ;;
 esac
 if [ -n "${STUB_BROKEN:-}" ]; then
     echo "error: the server is unreachable" >&2
@@ -379,6 +383,10 @@ case "$1 $2" in
             cat > /dev/null
             exit 0
         fi
+        # Read stdin to its end, as the real exec -i does: a writer
+        # piping into the toolbox, under pipefail, otherwise fails
+        # with SIGPIPE when this exits first.
+        cat > /dev/null
         shift 6
         toolbox "$@" ;;
     "exec sigul-server-0")
@@ -439,9 +447,12 @@ def execute(
     )
     env.update(settings)
     try:
+        # stdin at EOF, so the toolbox stand-in's drain of an exec
+        # the script feeds nothing returns at once.
         done = subprocess.run(
             ["bash", str(script)],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,

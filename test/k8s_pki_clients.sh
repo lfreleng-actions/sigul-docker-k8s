@@ -264,7 +264,11 @@ trap cleanup EXIT
 
 ### Cluster and first install (shared client certificate) ###########
 
-if ! kind get clusters 2>/dev/null | grep -qx "${CLUSTER}"; then
+# The cluster list is read whole before it is searched: grep -q stops
+# at its first match, and under pipefail a writer still writing would
+# then fail with SIGPIPE.
+CLUSTERS="$(kind get clusters 2>/dev/null || true)"
+if ! grep -qx "${CLUSTER}" <<<"${CLUSTERS}"; then
     log "creating kind cluster ${CLUSTER}"
     kind create cluster --name "${CLUSTER}" --wait 120s
 fi
@@ -550,11 +554,14 @@ expiring_listing() {
 in_toolbox mkdir -m 700 -p "${EXPIRING_HOME}" >/dev/null
 expiring_gpg --quick-gen-key 'Sigul expiry test <expiry@example.invalid>' \
     rsa2048 cert never >/dev/null
-EXPIRING_PRIMARY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec { print $10; exit }')"
+# The awk programs read the listing to its end rather than exit at the
+# first match: under pipefail, a writer still writing would then fail
+# with SIGPIPE and end the run.
+EXPIRING_PRIMARY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec && !n++ { print $10 }')"
 expiring_gpg --quick-add-key "${EXPIRING_PRIMARY}" rsa2048 sign \
     "seconds=${EXPIRING_LIFETIME}" >/dev/null
 EXPIRING_SUBKEY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec { print $10 }' | sed -n 2p)"
-EXPIRES_AT="$(expiring_listing | awk -F: '$1 == "sub" { print $7; exit }')"
+EXPIRES_AT="$(expiring_listing | awk -F: '$1 == "sub" && !n++ { print $7 }')"
 EXPIRED_ON="$(date -u -d "@${EXPIRES_AT}" +%Y-%m-%dT%H:%M:%SZ)"
 expiring_gpg --yes --armor --output /workspace/expiring-key.asc \
     --export-secret-subkeys "${EXPIRING_SUBKEY}!" >/dev/null
@@ -814,6 +821,8 @@ if [ -n "${LARGE_TMP}" ]; then
     read -r tmp_below tmp_full 2>/dev/null < "${LARGE_TMP}/tmp-peak.full" || true
     # The request's own lines in the server's log: the first 'Signed
     # data' written since signing began, and the 'Request:' before it.
+    # awk reads the log to its end, so the exec writing it never meets
+    # a closed pipe.
     request_line=""
     signed_line=""
     {
@@ -823,7 +832,7 @@ if [ -n "${LARGE_TMP}" ]; then
         | awk -v skip="${log_lines_before:-0}" '
             NR <= skip { next }
             /Request:/ { request = $0 }
-            /Signed data/ { print request; print; signed = 1; exit }
+            /Signed data/ && !signed { print request; print; signed = 1 }
             END { if (!signed) print request }') || true
     # A request that failed returned no signature, and the bridge's
     # deadline is one way it fails: its times are those of the
