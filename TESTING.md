@@ -519,6 +519,15 @@ Python that parses input someone else supplied:
   salt gives a deterministic non-crypt string; a `$6$` salt hashes
   with the rounds and salt it names, and a stored hash verifies its
   own password.
+- `test/fuzz_pin_chart_images.py`: `parse_digest()` and `pin_images()`
+  in `build-scripts/pin-chart-images.py`. `parse_digest()` refuses any
+  `--digest` argument but `component=sha256:<64 lowercase hex>`;
+  `pin_images()` either rewrites each named component's `repository`,
+  `tag` and `digest` lines, each present once, and leaves every other
+  line untouched, or raises `PinError`; a second run changes nothing.
+  A named component whose block appears twice must raise `PinError`;
+  today the script accepts some such inputs, kept as
+  `KNOWN_DEFECT_CASES` in the harness until it refuses them.
 
 The organisation's daily fuzz job finds each harness by its
 `import atheris` line and runs it; this repository carries no fuzz
@@ -527,6 +536,7 @@ workflow. To fuzz by hand on Linux x86_64 with CPython 3.12 to 3.14:
 ```bash
 pip install atheris
 python test/fuzz_crypt_compat.py -max_total_time=60
+python test/fuzz_pin_chart_images.py -max_total_time=60
 python test/fuzz_crypt_compat.py crash-<hash>   # replay one input
 ```
 

@@ -23,6 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import fuzz_crypt_compat as fc  # noqa: E402
+import fuzz_pin_chart_images as fp  # noqa: E402
 
 FAILURES: list[str] = []
 
@@ -215,10 +216,178 @@ def crypt_regressions() -> None:
     )
 
 
+def pin_controls() -> None:
+    """Each parse_digest() and pin_images() oracle property rejects a wrong result."""
+    good = f"bridge={fp.ALL[0].split('=', 1)[1]}"
+    parts = ("bridge", good.split("=", 1)[1])
+    other = "sha256:" + "9" * 64
+    refusal = fp.PinError("refused")
+
+    accepts(
+        "parse_digest: the real parts",
+        lambda: fp.verify_parse_digest(good, fp.parse_digest(good)),
+    )
+    try:
+        _ = fp.parse_digest("")
+    except fp.PinError:
+        check("parse_digest: an empty argument is refused", True, "PinError")
+    else:
+        check("parse_digest: an empty argument is refused", False, "accepted")
+    rejects(
+        "parse_digest: a malformed argument accepted",
+        lambda: fp.verify_parse_digest("bridge=sha256:" + "A" * 64, parts),
+    )
+    rejects(
+        "parse_digest: a malformed argument refused with ValueError",
+        lambda: fp.verify_parse_digest("bridge", ValueError("refused")),
+    )
+    rejects(
+        "parse_digest: a well-formed argument refused",
+        lambda: fp.verify_parse_digest(good, refusal),
+    )
+    rejects(
+        "parse_digest: another digest returned",
+        lambda: fp.verify_parse_digest(good, ("bridge", other)),
+    )
+    rejects(
+        "parse_digest: the parts swapped",
+        lambda: fp.verify_parse_digest(good, (parts[1], parts[0])),
+    )
+
+    text = fp.VALUES
+    digests = dict(fp.parse_digest(arg) for arg in fp.ALL)
+    real_out: str = fp.pin_images(text, fp.BASE, fp.TAG, dict(digests))
+
+    def real_rerun(new_text: str) -> str:
+        return fp.pin_images(new_text, fp.BASE, fp.TAG, dict(digests))
+
+    def verify(outcome: object, rerun: fp.PinFn = real_rerun) -> Callable[[], None]:
+        return lambda: fp.verify_pin(text, fp.BASE, fp.TAG, digests, outcome, rerun)
+
+    def refuse_rerun(_new_text: str) -> str:
+        raise fp.PinError("refused")
+
+    accepts("pin_images: the real result", verify(real_out))
+    rejects("pin_images: the pins left as they were", verify(text))
+    rejects(
+        "pin_images: another line changed",
+        verify(real_out.replace("replicaCount: 1", "replicaCount: 2")),
+    )
+    rejects(
+        "pin_images: the repositories of two components swapped",
+        verify(
+            real_out.replace("/bridge\n", "/TMP\n")
+            .replace("/server\n", "/bridge\n")
+            .replace("/TMP\n", "/server\n")
+        ),
+    )
+    rejects("pin_images: a line added", verify(real_out + "extra: 1\n"))
+    rejects("pin_images: a result that is not a str", verify(real_out.encode()))
+    rejects("pin_images: every field found but PinError raised", verify(refusal))
+    rejects(
+        "pin_images: a second run that changes the output",
+        verify(real_out, lambda new_text: new_text + "x"),
+    )
+    rejects(
+        "pin_images: a second run that refuses the output",
+        verify(real_out, refuse_rerun),
+    )
+    missing = {"signer": "sha256:" + "d" * 64}
+    rejects(
+        "pin_images: a missing component not refused",
+        lambda: fp.verify_pin(text, fp.BASE, fp.TAG, missing, text, real_rerun),
+    )
+    rejects(
+        "pin_images: a missing component refused with ValueError",
+        lambda: fp.verify_pin(
+            text, fp.BASE, fp.TAG, missing, ValueError("refused"), real_rerun
+        ),
+    )
+    surrogate = "\udc80\n"
+    rejects(
+        "pin_images: a result that does not encode as UTF-8",
+        lambda: fp.verify_pin(surrogate, fp.BASE, fp.TAG, {}, surrogate, real_rerun),
+    )
+
+    bridge = dict(fp.parse_digest(arg) for arg in fp.ALL[:1])
+
+    def same_text(new_text: str) -> str:
+        return new_text
+
+    def verify_dup(dup_text: str, outcome: object) -> Callable[[], None]:
+        return lambda: fp.verify_pin(
+            dup_text, fp.BASE, fp.TAG, bridge, outcome, same_text
+        )
+
+    for index, (_, _, _, dup_text) in enumerate(fp.KNOWN_DEFECT_CASES):
+        rewritten = dup_text.replace("old/bridge", "owner/repo/bridge")
+        rejects(
+            f"pin_images: a repeated component block {index} accepted",
+            verify_dup(dup_text, rewritten),
+        )
+        accepts(
+            f"pin_images: a repeated component block {index} refused",
+            verify_dup(dup_text, refusal),
+        )
+
+
+def pin_framing() -> None:
+    """Every seed's header and text survive encoding, empty fields too."""
+    cases: tuple[tuple[str, str, list[str], str], ...] = (
+        *fp.SEED_CASES,
+        *fp.KNOWN_DEFECT_CASES,
+        ("", "", [], ""),
+        ("", "", ["", ""], ""),
+        ("", "", [""], "\x00\x00text"),
+    )
+    lost = [
+        index
+        for index, case in enumerate(cases)
+        if fp.decode_input(fp.encode_input(*case)) != case
+    ]
+    check(
+        "pin-chart-images: seed framing round-trips",
+        not lost,
+        f"{len(cases)} cases, lost: {lost or 'none'}",
+    )
+    empty_tag = fp.encode_input(fp.BASE, "", fp.ALL[:1], fp.VALUES)
+    check(
+        "pin-chart-images: an empty tag keeps its --digest argument",
+        fp.decode_input(empty_tag) == (fp.BASE, "", fp.ALL[:1], fp.VALUES),
+        "header and text as given",
+    )
+    check(
+        "pin-chart-images: input that ends in the header",
+        fp.decode_input(b"\x02a\x00b") == ("a", "b", ["", ""], "")
+        and fp.decode_input(b"") == ("", "", [], ""),
+        "missing fields and text are empty",
+    )
+
+
+def pin_known_defects() -> None:
+    """Inputs pin_images() accepts against its contract, still caught."""
+    for index, seed in enumerate(fp.KNOWN_DEFECTS):
+        try:
+            fp.check(seed)
+        except AssertionError:
+            caught = True
+        else:
+            caught = False
+        check(
+            f"pin_images: known defect {index} still caught",
+            caught,
+            "if this fails, the script refuses it now: move it to SEED_CASES",
+        )
+
+
 def main() -> int:
     replay("crypt_compat", fc.SEEDS, fc.check)
     crypt_controls()
     crypt_regressions()
+    replay("pin-chart-images", fp.SEEDS, fp.check)
+    pin_controls()
+    pin_framing()
+    pin_known_defects()
 
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) failed:")
