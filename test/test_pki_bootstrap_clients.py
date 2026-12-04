@@ -16,7 +16,7 @@
 # and checked: its nickname, its CN, a clientAuth-only extended key
 # usage, a serial no other certificate shares, that it validates as an
 # SSL client against the published CA, and that it and the CA carry
-# RSA keys of KEY_BITS.
+# RSA keys of KEY_BITS and are signed with SIGNATURE_HASH.
 #
 # Needs bash, certutil and pk12util; run inside the sigul bridge
 # image, which the bootstrap Job also uses:
@@ -62,6 +62,8 @@ PASSWORDS = "sigul-passwords"
 MARKER = "sigul-pki-bootstrapped"
 # The RSA key size pki-bootstrap.sh gives the CA and every certificate.
 KEY_BITS = "4096"
+# The hash pki-bootstrap.sh signs the CA and every certificate with.
+SIGNATURE_HASH = "SHA-384"
 # How the script refuses an auto run whose client set changed.
 IDENTITY_CHANGED = "differ from those the completed"
 FIXED_SECRETS = [
@@ -230,6 +232,12 @@ def modulus_bits(listing: str) -> int:
     return 4 * len(re.findall(r"[0-9a-f]", block.group(1))) if block else 0
 
 
+def signature_hash(listing: str) -> str:
+    """The signature hash named in certutil -L output, e.g. SHA-384."""
+    algorithm = re.search(r"Signature Algorithm: .*?(SHA-\d+)", listing)
+    return algorithm.group(1) if algorithm else ""
+
+
 def inspect_bundle(release: Release, secret: str, tag: str) -> dict[str, str]:
     """Import a published client.p12 as nss-init.sh does and describe it."""
     db = release.root / f"nss-{tag}"
@@ -296,6 +304,8 @@ def inspect_bundle(release: Release, secret: str, tag: str) -> dict[str, str]:
         "verify": verify.strip(),
         "key_bits": str(modulus_bits(listing)),
         "ca_key_bits": str(modulus_bits(ca_listing)),
+        "hash": signature_hash(listing),
+        "ca_hash": signature_hash(ca_listing),
     }
 
 
@@ -344,6 +354,11 @@ def test_per_client_issuance(tmp: Path) -> None:
             f"{client}'s certificate and its CA carry {KEY_BITS}-bit RSA keys",
             info["key_bits"] == KEY_BITS and info["ca_key_bits"] == KEY_BITS,
             f"certificate {info['key_bits']}, CA {info['ca_key_bits']}",
+        )
+        check(
+            f"{client}'s certificate and its CA are signed with {SIGNATURE_HASH}",
+            info["hash"] == SIGNATURE_HASH and info["ca_hash"] == SIGNATURE_HASH,
+            f"certificate {info['hash']}, CA {info['ca_hash']}",
         )
     check(
         "every client certificate has its own serial",
@@ -443,6 +458,11 @@ def test_shared_default(tmp: Path) -> None:
         f"the shared certificate and its CA carry {KEY_BITS}-bit RSA keys",
         info.get("key_bits") == KEY_BITS and info.get("ca_key_bits") == KEY_BITS,
         f"certificate {info.get('key_bits')}, CA {info.get('ca_key_bits')}",
+    )
+    check(
+        f"the shared certificate and its CA are signed with {SIGNATURE_HASH}",
+        info.get("hash") == SIGNATURE_HASH and info.get("ca_hash") == SIGNATURE_HASH,
+        f"certificate {info.get('hash')}, CA {info.get('ca_hash')}",
     )
 
     # A marker written before pki.clients existed has no

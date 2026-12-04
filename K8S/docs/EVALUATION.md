@@ -90,7 +90,9 @@ Consequences for Kubernetes:
   private key never leaves that NSS DB.
 - Leaf certs for bridge/server/client: RSA 4096, SHA-256,
   `CN=${FQDN}` + one DNS SAN, EKU `serverAuth,clientAuth` (everything
-  does mutual TLS), default 10-year validity.
+  does mutual TLS), default 10-year validity. The chart's PKI bootstrap
+  signs with SHA-384 instead; an existing chart trust domain keeps its
+  hash until regenerated (`pki.mode=force`).
 - Distribution: public CA cert + PKCS#12 bundles (server/client) are
   exported into subdirectories of the bridge NSS volume; server and
   client containers mount that volume read-only and import into their
