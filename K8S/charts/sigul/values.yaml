@@ -119,9 +119,9 @@ pki:
   # FQDN placed in certificate CN/SANs. Internal service DNS SANs are
   # added automatically.
   #
-  # MUST be final before the first bootstrap. By default the Job
-  # discards the CA private key with its pod, and even with
-  # retainCAKey below no mode yet re-issues a leaf from the kept key:
+  # MUST be final before the first bootstrap. The Job keeps the CA
+  # private key by default (retainCAKey below), but no mode yet
+  # re-issues a leaf from the kept key:
   # changing this afterwards means pki.mode=force, which regenerates
   # the whole trust domain and invalidates every client bundle already
   # distributed. Deploying with the placeholder below commits to it.
@@ -144,8 +144,8 @@ pki:
   # server.adminUser (the toolbox mounts that one), and
   # server.lenientUsernameCheck is "no".
   #
-  # Like externalFQDN, the list is fixed at bootstrap: by default the
-  # CA key is discarded, and no mode yet issues from a kept one, so
+  # Like externalFQDN, the list is fixed at bootstrap: no mode yet
+  # issues from the kept CA key (retainCAKey below), so
   # adding or removing a client later means pki.mode=force and new
   # bundles for every client. See the chart README, "Per-client
   # certificates".
@@ -153,17 +153,20 @@ pki:
   #  - name: admin
   #  - name: opensearch-canary
   # Keep the CA private key, for future leaf re-issue without a full
-  # rotation. false (the default) discards it with the bootstrap pod.
-  # true pre-creates <release>-ca-key, which the bootstrap fills with
-  # ca.p12 (the sigul-ca certificate and key) and ca-p12-password
-  # whenever it generates a trust domain. No workload mounts it; only
-  # the bootstrap Job's Role names it. Must be a boolean.
+  # rotation. true (the default) pre-creates <release>-ca-key, which
+  # the bootstrap fills with ca.p12 (the sigul-ca certificate and
+  # key) and ca-p12-password whenever it generates a trust domain. No
+  # workload mounts it; only the bootstrap Job's Role names it. false
+  # discards the key with the bootstrap pod, as earlier chart versions
+  # did by default. Must be a boolean.
   #
-  # Nothing issues from the kept key yet. Turning this on for an
-  # installation that has bootstrapped needs one pki.mode=force
-  # rotation, and turning it off leaves the Secret in place until it
-  # is deleted by hand. See the chart README, "Keeping the CA key".
-  retainCAKey: false
+  # Nothing issues from the kept key yet. An installation that
+  # bootstrapped with the key discarded keeps running unchanged, and
+  # its bootstrap Job logs a warning, until its next pki.mode=force
+  # rotation keeps the key; false silences the warning. Turning this
+  # off leaves a kept key's Secret in place until it is deleted by
+  # hand. See the chart README, "Keeping the CA key".
+  retainCAKey: true
   # Placement of the bootstrap Job, which generates the CA private
   # key and every leaf key in a memory-backed scratch NSS DB. It
   # follows the server by default because a taint only repels: a Job

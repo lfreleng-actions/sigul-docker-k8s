@@ -21,9 +21,12 @@ Usage:
            stdout - decoded Secret bytes never leave this process
     publish-secrets.py matches NAME KEY VALUE
         -> exit 0 if Secret NAME's KEY holds exactly VALUE, 1 if it
-           differs or is absent; prints nothing, so a bookkeeping
-           value outside any vetted set can be compared without
-           reaching stdout
+           differs or is absent, 3 if the Secret could not be read
+           (an API or ServiceAccount failure, or a value that does
+           not decode as base64 UTF-8 text), so a caller never
+           mistakes an unanswered question for a mismatch; prints
+           nothing, so a bookkeeping value outside any vetted set can
+           be compared without reaching stdout
     publish-secrets.py apply NAME [--if-absent]
         [--file key=path]... [--literal k=v]...
         -> create or replace Secret NAME (replace carries the
@@ -47,6 +50,7 @@ import sys
 from collections.abc import Callable
 from typing import cast
 
+import requests
 from k8s_api import (
     apply_secret,
     delete_pod,
@@ -72,6 +76,10 @@ PRINTABLE_KEYS: dict[str, frozenset[str]] = {
 # any recognized value": the state machine fails closed on it, and
 # boolean comparisons come out false.
 UNRECOGNIZED = "unrecognized"
+
+# 'matches' exits with this when it could not read the Secret at all,
+# distinct from 1 (differs or absent).
+UNREADABLE = 3
 
 
 def vetted_output(key: str, value: str) -> str:
@@ -103,7 +111,17 @@ def cmd_get(args: argparse.Namespace) -> int:
 
 
 def cmd_matches(args: argparse.Namespace) -> int:
-    value = get_secret_key(str(args.name), str(args.key))  # pyright: ignore[reportAny]
+    try:
+        value = get_secret_key(str(args.name), str(args.key))  # pyright: ignore[reportAny]
+    # ValueError covers a value that is not base64 (binascii.Error) or
+    # not UTF-8 (UnicodeDecodeError), and a body that is not JSON.
+    except (requests.RequestException, OSError, KeyError, ValueError, TypeError) as exc:
+        print(
+            f"[publish-secrets] cannot read Secret {args.name}:"  # pyright: ignore[reportAny]
+            + f" {type(exc).__name__}: {exc}",
+            file=sys.stderr,
+        )
+        return UNREADABLE
     return 0 if value is not None and value == str(args.value) else 1  # pyright: ignore[reportAny]
 
 

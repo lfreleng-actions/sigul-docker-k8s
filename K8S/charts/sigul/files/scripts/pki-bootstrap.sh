@@ -274,9 +274,6 @@ PKI_SECRETS=(
     "${CLIENT_SECRETS[@]}"
     "${SECRET_PASSWORDS}"
 )
-# A kept CA key is PKI material like the rest: checked for
-# completeness, and counted before anything is regenerated over it.
-[ "${RETAIN_CA_KEY}" != true ] || PKI_SECRETS+=("${SECRET_CA_KEY}")
 
 is_client_secret() {
     local s
@@ -396,11 +393,33 @@ fi
 # Whether the trust domain the marker records kept its CA key. A
 # marker from before pki.retainCAKey has no such key: its bootstrap
 # discarded the CA key. 'matches' prints nothing, so this reads the
-# marker without adding a key to the printable set.
+# marker without adding a key to the printable set. Only its exit 1
+# means "not kept": any other failure is a read that did not happen,
+# and taking it for "not kept" would drop a kept key's Secret from the
+# completeness check below.
 MARKER_CA_KEY_RETAINED=false
-if [ "${MARKER_STATE}" != "none" ] \
-        && "${PUBLISH[@]}" matches "${SECRET_MARKER}" ca-key-retained true; then
-    MARKER_CA_KEY_RETAINED=true
+if [ "${MARKER_STATE}" != "none" ]; then
+    rc=0
+    "${PUBLISH[@]}" matches "${SECRET_MARKER}" ca-key-retained true || rc=$?
+    case "${rc}" in
+        0) MARKER_CA_KEY_RETAINED=true ;;
+        1) ;;
+        *)
+            die "Could not read 'ca-key-retained' from marker Secret
+'${SECRET_MARKER}' (exit ${rc}), so whether this trust domain kept its
+CA key is unknown. Refusing to guess; a retry reads it again."
+            ;;
+    esac
+fi
+
+# A kept CA key is PKI material like the rest: checked for
+# completeness, and counted before anything is regenerated over it.
+# Not on a completed bootstrap that discarded its key, though: there
+# the Secret was never filled, and counting it would report it as lost
+# material.
+if [ "${RETAIN_CA_KEY}" = true ] && { [ "${MARKER_STATE}" != complete ] \
+        || [ "${MARKER_CA_KEY_RETAINED}" = true ]; }; then
+    PKI_SECRETS+=("${SECRET_CA_KEY}")
 fi
 
 PKI_COMPLETE=0
@@ -474,15 +493,6 @@ earlier trust domain holds a certificate the current CA did not sign,
 so it cannot be reused. Issuing a different set needs a new trust
 domain: re-run with PKI_MODE=force (pki.mode=force; breaks existing
 client bundles), or restore the previous pki.clients."
-    # Ahead of the completeness check, which would otherwise report
-    # the never-filled CA key Secret as lost material.
-    [ "${RETAIN_CA_KEY}" != true ] || [ "${MARKER_CA_KEY_RETAINED}" = true ] \
-        || die "RETAIN_CA_KEY is true (pki.retainCAKey) but the completed
-bootstrap discarded its CA key: the CA that signed the live
-certificates cannot be recovered, so there is no key to keep. Keeping
-one needs a new trust domain: re-run with PKI_MODE=force
-(pki.mode=force; breaks existing client bundles), or set
-pki.retainCAKey back to false."
     # The marker alone is not proof the material survived: verify
     # every PKI Secret is still populated (an accidentally deleted
     # Secret recreated empty by a sync would otherwise strand newly
@@ -494,6 +504,18 @@ restored after bootstrap. Restore the Secrets from backup, or
 regenerate the entire trust domain with PKI_MODE=force (breaks
 existing client bundles; the only way to add or remove a client)."
     log "Marker Secret '${SECRET_MARKER}' complete and all PKI Secrets verified - already bootstrapped (mode=auto)"
+    # A release bootstrapped before pki.retainCAKey defaulted to true
+    # (#218): the upgrade must keep it running, so warn and write
+    # nothing. The marker goes on saying the key was not kept, and
+    # the CA key Secret stays empty.
+    if [ "${RETAIN_CA_KEY}" = true ] && [ "${MARKER_CA_KEY_RETAINED}" = false ]; then
+        log "WARNING: pki.retainCAKey is true, but this trust domain's CA key"
+        log "was discarded when it was bootstrapped, and cannot be recovered."
+        log "The release keeps working as before, and Secret '${SECRET_CA_KEY}'"
+        log "stays empty. The key will be kept from the next rotation"
+        log "(pki.mode=force, which breaks existing client bundles)."
+        log "To silence this warning, set pki.retainCAKey: false."
+    fi
     if [ "${RETAIN_CA_KEY}" = false ] && [ "${MARKER_CA_KEY_RETAINED}" = true ]; then
         log "WARNING: pki.retainCAKey is false, but the completed bootstrap"
         log "kept its CA key, and Secret '${SECRET_CA_KEY}' still holds it."
@@ -710,10 +732,11 @@ fi
 
 # ---------------------------------------------------------------------------
 # Exports: public certs as PEM, leaf keypairs as PKCS#12.
-# By default the CA private key is exported to NO artifact - it exists
-# only in this Job's scratch NSS DB and dies with the pod, and leaf
-# re-issue means re-running with PKI_MODE=force. With RETAIN_CA_KEY
-# (pki.retainCAKey) it is also exported, with the CA certificate, to a
+# Without RETAIN_CA_KEY (pki.retainCAKey: false) the CA private key is
+# exported to NO artifact - it exists only in this Job's scratch NSS DB
+# and dies with the pod, and leaf re-issue means re-running with
+# PKI_MODE=force. With RETAIN_CA_KEY (pki.retainCAKey, the chart's
+# default) it is also exported, with the CA certificate, to a
 # PKCS#12 under a password of its own, and published to SECRET_CA_KEY
 # alone, which no workload mounts, for a future re-issue mode (see
 # EVALUATION.md 4.2, Option B). Both files stay in the scratch, so

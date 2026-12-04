@@ -44,6 +44,11 @@
 #     brings /tmp's total over the file's size is not taken for the
 #     whole file: the upload's end is the time its own file is whole
 #
+# They also play the upgrade of a release that discarded its CA key
+# to the kept-key default (#218): the Job's warning, an empty CA key
+# Secret and a marker saying false until a forced rotation keeps the
+# key, and a fresh install in a namespace of its own.
+#
 # They also play the rotation with the server unready (#213): the
 # last bootstrap Job to copy, and a server pod replaced once the copy
 # is created.
@@ -106,8 +111,14 @@ case "$1" in
 esac
 """
 
+# A forced rotation keeps the CA key from then on (#218).
 HELM = f"""#!/bin/bash
-[ -z "${{STUB_PASS:-}}" ] || exit 0
+if [ -n "${{STUB_PASS:-}}" ]; then
+    case " $* " in
+        *" pki.mode=force "*) touch "${{STUB_STATE}}/kept" ;;
+    esac
+    exit 0
+fi
 echo "Error: UPGRADE FAILED: context deadline exceeded" >&2
 exit {HELM_STATUS}
 """
@@ -180,7 +191,11 @@ case "$1" in
         # server pod is replaced once it exists.
         [ "$2" != -f ] || cat > "${STUB_STATE}/rotation-job"
         exit 0 ;;
-    apply | label | wait | rollout | scale) exit 0 ;;
+    apply)
+        # Read the manifest piped in, as the real apply -f - does.
+        [ "$2" != -f ] || cat > /dev/null
+        exit 0 ;;
+    delete | label | wait | rollout | scale) exit 0 ;;
 esac
 if [ -n "${STUB_BROKEN:-}" ]; then
     echo "error: the server is unreachable" >&2
@@ -358,16 +373,31 @@ case "$1 $2" in
             '{"labels": {"controller-uid": "x"}}, "spec": {"containers":' \
             '[{"env": [{"name": "PKI_MODE", "value": "auto"}]}]}}}}' ;;
     "get secret")
-        # The marker's ca-key-retained says true (#215); every other
-        # value is "secret".
+        # Until a forced rotation keeps the CA key (#218), the marker's
+        # ca-key-retained says false and the CA key Secret is empty;
+        # from then on it says true (#215). Every other value is
+        # "secret".
         case "$*" in
-            *ca-key-retained*) printf dHJ1ZQ== ;;
+            *ca-key-retained*)
+                if [ -e "${STUB_STATE}/kept" ]; then
+                    printf dHJ1ZQ==
+                else
+                    printf ZmFsc2U=
+                fi ;;
+            *" jsonpath={.data}")
+                [ ! -e "${STUB_STATE}/kept" ] || printf '{"ca.p12": "c2VjcmV0"}' ;;
             *) printf c2VjcmV0 ;;
         esac ;;
     "get events") echo "Liveness probe failed" ;;
     "get statefulset,deployment,job") echo "kind: List" ;;
     "describe pods") echo "describe $4" ;;
     "logs -l") echo "current $3" ;;
+    # The bootstrap Job's run over the release that discarded its CA
+    # key (#218).
+    "logs job.apps/"*)
+        echo "[pki-bootstrap] WARNING: pki.retainCAKey is true, but this trust domain's CA key"
+        echo "[pki-bootstrap] was discarded when it was bootstrapped, and cannot be recovered."
+        echo "[pki-bootstrap] (pki.mode=force, which breaks existing client bundles)." ;;
     "logs "*) echo "previous $2 $4 $*" ;;
     "exec sigul-bridge-abc") echo "bridge daemon log" ;;
     "exec -i")
@@ -379,6 +409,10 @@ case "$1 $2" in
             cat > /dev/null
             exit 0
         fi
+        # Read stdin to its end, as the real exec -i does: a writer
+        # piping into the toolbox, under pipefail, otherwise fails
+        # with SIGPIPE when this exits first.
+        cat > /dev/null
         shift 6
         toolbox "$@" ;;
     "exec sigul-server-0")
@@ -439,9 +473,12 @@ def execute(
     )
     env.update(settings)
     try:
+        # stdin at EOF, so the toolbox stand-in's drain of an exec
+        # the script feeds nothing returns at once.
         done = subprocess.run(
             ["bash", str(script)],
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             check=False,

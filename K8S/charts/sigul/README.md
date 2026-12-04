@@ -169,9 +169,9 @@ templates as comments):
 
 - **PKI bootstrap Job** (Argo sync-wave -1): generates CA + component
   certs with `certutil` (Sigul's native mechanics, unchanged) in a
-  memory-backed scratch dir, publishes Secrets via the API, then
-  discards the CA private key with the pod (unless
-  `pki.retainCAKey`). Idempotent via a marker
+  memory-backed scratch dir, and publishes Secrets via the API,
+  keeping the CA private key in a Secret of its own (or discarding it
+  with the pod, with `pki.retainCAKey: false`). Idempotent via a marker
   Secret (`pki.mode: auto|force|skip`). Issues either one shared
   client certificate or, with `pki.clients`, one `clientAuth`
   certificate per Sigul user (`CN=<name>`), each in its own Secret.
@@ -205,9 +205,11 @@ Produced by the bootstrap Job, consumed by workloads:
 
 (1) Only when `pki.clients` is empty. (2) One Secret per `pki.clients`
 entry; the toolbox mounts the `server.adminUser` entry's Secret, and
-each other entry's Secret backs that client's bundle. (3) Only when
-`pki.retainCAKey` is true; only the bootstrap Job's Role names it, and
-no pod mounts it. See [Keeping the CA key](#keeping-the-ca-key).
+each other entry's Secret backs that client's bundle. (3) Unless
+`pki.retainCAKey` is false; only the bootstrap Job's Role names it, and
+no pod mounts it. A release that bootstrapped with the key discarded
+leaves it empty until its next rotation. See
+[Keeping the CA key](#keeping-the-ca-key).
 
 The chart pre-creates every Secret in this table that the values
 select, empty and with the same protections (`helm.sh/resource-policy:
@@ -217,10 +219,11 @@ keep`, Argo CD `Prune=false,Delete=false`), and the bootstrap Role's
 **Argo CD:** the Job writes `/data` of these Secrets after the chart
 created them empty, so the Application must ignore that field or a
 sync blanks them. The example in `K8S/argocd/` ignores `/data` on
-every Secret, which covers the per-client Secrets too. An Application
-that lists the PKI Secrets by name must add each
+every Secret, which covers the per-client Secrets and the CA key's
+too. An Application that lists the PKI Secrets by name must add each
 `<release>-client-<name>-p12` to its `ignoreDifferences` before
-setting `pki.clients`.
+setting `pki.clients`, and `<release>-ca-key` before the release's
+first bootstrap or next rotation keeps the key.
 
 ## Volume permissions and Pod Security Standards
 
@@ -505,9 +508,9 @@ access with that user's own bundle instead.
 
 ### Adopting `pki.clients` on an existing installation
 
-The CA private key does not survive a bootstrap, and even a key kept
-with [`pki.retainCAKey`](#keeping-the-ca-key) has no re-issue mode to
-use it yet, so the list is fixed at bootstrap: adopting it, like any
+Even the CA key [`pki.retainCAKey`](#keeping-the-ca-key) keeps has
+no re-issue mode to use it yet, so the list is fixed at bootstrap:
+adopting it, like any
 change to it, regenerates the whole trust domain and invalidates every
 client bundle issued so far.
 Keys, users and grants live on the server's volume and are untouched.
@@ -568,18 +571,12 @@ nothing. Remove the entry at the next planned rotation.
 
 ## Keeping the CA key
 
-By default the bootstrap Job discards the CA private key with its pod,
-so no leaf certificate can ever be issued again without regenerating
-the whole trust domain (`pki.mode: force`), which invalidates every
-client bundle. Setting `pki.retainCAKey: true` keeps it instead:
+The bootstrap Job keeps the CA private key by default
+(`pki.retainCAKey: true`), so that a later re-issue mode can issue a
+leaf certificate without regenerating the whole trust domain.
 
-```yaml
-pki:
-  retainCAKey: true
-```
-
-The chart then pre-creates `<release>-ca-key`, empty and protected
-like the other PKI Secrets, and adds it to the bootstrap Role's
+The chart pre-creates `<release>-ca-key`, empty and protected like the
+other PKI Secrets, and adds it to the bootstrap Role's
 `resourceNames`. Whenever the Job generates a trust domain it exports
 the CA certificate and key to a PKCS#12 under a random password of its
 own, and publishes both to that Secret:
@@ -592,6 +589,19 @@ own, and publishes both to that Secret:
 The marker records `ca-key-retained` with the choice the generating
 run made. The value must be a boolean: `true` or `false`, unquoted.
 
+**Opting out.** `pki.retainCAKey: false` discards the key with the
+bootstrap pod, as earlier chart versions did by default, and renders
+neither the Secret nor its Role grant:
+
+```yaml
+pki:
+  retainCAKey: false
+```
+
+No leaf certificate can then be issued again without regenerating the
+whole trust domain (`pki.mode: force`), which invalidates every client
+bundle.
+
 **This step does not yet re-issue anything.** It stores the key so
 that a later re-issue mode can add a client or replace a leaf
 certificate without a full rotation (EVALUATION.md 4.2, Option B).
@@ -601,24 +611,41 @@ needs `pki.mode: force`.
 **Who can read it.** No pod mounts or reads the Secret; the bootstrap
 Job's Role is the only chart RBAC that names it. But anyone who can
 read Secrets in the namespace can read it, and with it sign a client
-certificate the bridge and server accept. Turn this on only where
+certificate the bridge and server accept. Keep it only where
 namespace Secret access is limited to the people who may already
 read the other PKI Secrets, and keep the toolbox and CI identities
-out of that group.
+out of that group; otherwise opt out.
 
 **Backups are yours.** The chart does not back the Secret up. Losing
-it returns the release to the default: a full rotation for any
+it leaves the release as if it had opted out: a full rotation for any
 certificate change. A backup of it is a backup of the CA.
 
-**Adopting on an installation that has bootstrapped.** The key of the
-running trust domain is gone, so there is nothing to keep. With the
-value on, an `auto` run over a marker that does not record a kept key
-refuses, naming `pki.mode=force`. Adopt it with one rotation, as in
+**Upgrading a release that bootstrapped earlier.** A release
+bootstrapped by a chart version that discarded the key by default has
+no key to keep: the CA that signed its live certificates cannot be
+recovered. Upgrading it with the value unset changes nothing until its
+next rotation. The chart pre-creates `<release>-ca-key`, and the
+bootstrap Job's `auto` run succeeds, writes nothing, leaves the Secret
+empty and the marker recording the key as discarded, and logs a
+warning on every sync:
+
+```text
+[pki-bootstrap] WARNING: pki.retainCAKey is true, but this trust domain's CA key
+[pki-bootstrap] was discarded when it was bootstrapped, and cannot be recovered.
+```
+
+The next `pki.mode: force` rotation keeps the key, and breaks existing
+client bundles as every rotation does. To keep it sooner, rotate as in
 [Adopting `pki.clients`](#adopting-pkiclients-on-an-existing-installation):
-set `pki.retainCAKey: true` and `pki.mode: force`, sync, restart every
-component onto the new trust domain, set `pki.mode` back to `auto`,
-and hand every client its new bundle. Both changes can share the one
-rotation.
+set `pki.mode: force`, sync, restart every component onto the new
+trust domain, set `pki.mode` back to `auto`, and hand every client its
+new bundle. To silence the warning instead, set
+`pki.retainCAKey: false`.
+
+Under Argo CD, an Application that lists the PKI Secrets by name in
+`ignoreDifferences` must add `<release>-ca-key` before that rotation,
+or a sync empties the kept key; the example in `K8S/argocd/` ignores
+`/data` on every Secret.
 
 **Turning it off.** Setting the value back to `false` stops the chart
 naming the Secret, so the Job can no longer reach it, but the Secret
@@ -636,8 +663,9 @@ A `force` run with the value off warns the same way: the Secret then
 holds the superseded CA's key, which nothing trusts any more.
 
 **Argo CD:** an Application that lists the PKI Secrets by name in
-`ignoreDifferences` must add `<release>-ca-key` before setting the
-value; the example in `K8S/argocd/` ignores `/data` on every Secret.
+`ignoreDifferences` must add `<release>-ca-key` before the release's
+first bootstrap, or before the rotation that first keeps the key; the
+example in `K8S/argocd/` ignores `/data` on every Secret.
 
 ## Producing the CI client bundle
 

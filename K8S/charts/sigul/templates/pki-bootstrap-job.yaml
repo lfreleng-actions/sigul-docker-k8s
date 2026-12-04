@@ -320,8 +320,9 @@ spec:
             - name: SECRET_MARKER
               value: {{ include "sigul.secret.marker" . | quote }}
             {{- if eq (include "sigul.pki.retainCAKey" .) "true" }}
-            # pki.retainCAKey: export the CA key to this Secret. Absent,
-            # the script discards the key as it always has.
+            # pki.retainCAKey (the default): export the CA key to this
+            # Secret. Absent (pki.retainCAKey: false), the script
+            # discards the key.
             - name: RETAIN_CA_KEY
               value: "true"
             - name: SECRET_CA_KEY

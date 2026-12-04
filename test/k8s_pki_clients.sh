@@ -42,10 +42,18 @@
 # a forced rotation's restart still replaces it, and the new pod
 # becomes Ready against the rotated bridge.
 #
-# The rotation that adopts pki.clients also adopts pki.retainCAKey
-# (#215): the CA key Secret holds ca.p12 and its password, the marker
-# records the key as kept, and no pod in the namespace references the
-# Secret.
+# The first install discards the CA key, as releases bootstrapped
+# before pki.retainCAKey defaulted to true did (#218). Upgrading it
+# with the value unset keeps it running: the bootstrap Job completes
+# and warns that the key cannot be recovered, the CA is unchanged and
+# the admin still authenticates, and the CA key Secret stays empty
+# with the marker still recording the key as discarded.
+#
+# The rotation that adopts pki.clients then keeps the CA key (#215):
+# the CA key Secret holds ca.p12 and its password, the marker records
+# the key as kept, and no pod in the namespace references the Secret.
+# A fresh install in a namespace of its own, with the value unset,
+# keeps the key from its first bootstrap.
 #
 # The Compose stack the other integration tests use has no PKI
 # bootstrap Job, so this runs the chart's own.
@@ -264,7 +272,11 @@ trap cleanup EXIT
 
 ### Cluster and first install (shared client certificate) ###########
 
-if ! kind get clusters 2>/dev/null | grep -qx "${CLUSTER}"; then
+# The cluster list is read whole before it is searched: grep -q stops
+# at its first match, and under pipefail a writer still writing would
+# then fail with SIGPIPE.
+CLUSTERS="$(kind get clusters 2>/dev/null || true)"
+if ! grep -qx "${CLUSTER}" <<<"${CLUSTERS}"; then
     log "creating kind cluster ${CLUSTER}"
     kind create cluster --name "${CLUSTER}" --wait 120s
 fi
@@ -329,8 +341,9 @@ wait_for_release() {
         -o jsonpath='{.items[0].metadata.name}')"
 }
 
-log "installing with the shared client certificate"
+log "installing with the shared client certificate and the CA key discarded"
 "${HELM[@]}" upgrade --install "${RELEASE}" "${CHART}" "${BASE_VALUES[@]}" \
+    --set "pki.retainCAKey=false" \
     --wait --timeout 10m
 wait_for_release
 
@@ -367,13 +380,52 @@ else
     fail "the shared-certificate install authenticates the admin"
 fi
 
+### Upgrading to the kept-key default (#218) ########################
+
+CA_KEY_SECRET="${FULLNAME}-ca-key"
+CA_CERT="$(secret_value "${FULLNAME}-ca-public" ca.crt)"
+log "upgrading with pki.retainCAKey unset, now true by default"
+"${HELM[@]}" upgrade "${RELEASE}" "${CHART}" "${BASE_VALUES[@]}" \
+    --wait --timeout 10m
+wait_for_release
+
+UPGRADE_LOG="$(kube logs "$(newest job pki-bootstrap)" 2>&1 || true)"
+if grep -q 'WARNING: pki.retainCAKey is true' <<<"${UPGRADE_LOG}" \
+        && grep -q 'cannot be recovered' <<<"${UPGRADE_LOG}" \
+        && grep -q 'pki.mode=force' <<<"${UPGRADE_LOG}"; then
+    pass "the upgrade's bootstrap Job warns that the CA key cannot be recovered"
+else
+    fail "the upgrade's bootstrap Job warns that the CA key cannot be recovered"
+    printf '%s\n' "${UPGRADE_LOG}"
+fi
+if [ "$(secret_value "${FULLNAME}-ca-public" ca.crt)" = "${CA_CERT}" ]; then
+    pass "the upgrade keeps the CA"
+else
+    fail "the upgrade keeps the CA"
+fi
+if printf '%s\0' "${ADMIN_PASSWORD}" | sigul_as "${ADMIN_CONF}" list-users >/dev/null; then
+    pass "the upgraded release authenticates the admin"
+else
+    fail "the upgraded release authenticates the admin"
+fi
+if kube get secret "${CA_KEY_SECRET}" >/dev/null 2>&1 \
+        && [ -z "$(kube get secret "${CA_KEY_SECRET}" -o jsonpath='{.data}')" ]; then
+    pass "the upgrade leaves ${CA_KEY_SECRET} empty"
+else
+    fail "the upgrade leaves ${CA_KEY_SECRET} empty"
+fi
+if [ "$(secret_value "${FULLNAME}-pki-complete" ca-key-retained)" = false ]; then
+    pass "the marker still records ca-key-retained=false"
+else
+    fail "the marker still records ca-key-retained=false"
+fi
+
 ### Adopt per-client certificates (README runbook) ###################
 
-log "adopting pki.clients and pki.retainCAKey with pki.mode=force and strict checking"
+log "adopting pki.clients with pki.mode=force and strict checking"
 "${HELM[@]}" upgrade "${RELEASE}" "${CHART}" "${BASE_VALUES[@]}" \
     --set "pki.mode=force" \
     --set "pki.forceRestartWorkloads=true" \
-    --set "pki.retainCAKey=true" \
     --set "server.lenientUsernameCheck=no" \
     --set "pki.clients[0].name=admin" \
     --set "pki.clients[1].name=${CANARY}" \
@@ -392,7 +444,6 @@ done
 
 ### The kept CA key ##################################################
 
-CA_KEY_SECRET="${FULLNAME}-ca-key"
 if [ -n "$(kube get secret "${CA_KEY_SECRET}" -o jsonpath='{.data.ca\.p12}')" ] \
         && [ -n "$(kube get secret "${CA_KEY_SECRET}" -o jsonpath='{.data.ca-p12-password}')" ]; then
     pass "${CA_KEY_SECRET} holds ca.p12 and ca-p12-password"
@@ -422,6 +473,32 @@ if [ -n "${REFERENCED}" ] && ! grep -qxF "${CA_KEY_SECRET}" <<<"${REFERENCED}"; 
 else
     fail "no pod references ${CA_KEY_SECRET}: ${REFERENCED//$'\n'/ }"
 fi
+
+# A fresh install with the value unset keeps the key from its first
+# bootstrap. Its own namespace, without the toolbox, and only its Job
+# waited for.
+FRESH_NAMESPACE="${NAMESPACE}-fresh"
+fresh() { kubectl --context "${CONTEXT}" -n "${FRESH_NAMESPACE}" "$@"; }
+kubectl --context "${CONTEXT}" create namespace "${FRESH_NAMESPACE}" \
+    --dry-run=client -o yaml | kubectl --context "${CONTEXT}" apply -f -
+kubectl --context "${CONTEXT}" label namespace "${FRESH_NAMESPACE}" --overwrite \
+    pod-security.kubernetes.io/enforce=restricted >/dev/null
+log "installing afresh in ${FRESH_NAMESPACE} with pki.retainCAKey unset"
+helm --kube-context "${CONTEXT}" -n "${FRESH_NAMESPACE}" install "${RELEASE}" "${CHART}" \
+    "${BASE_VALUES[@]}" --set "adminToolbox.enabled=false"
+fresh wait --for=condition=Complete "$(fresh get job \
+    -l "app.kubernetes.io/instance=${RELEASE},app.kubernetes.io/component=pki-bootstrap" \
+    -o name | tail -1)" --timeout=5m
+if [ -n "$(fresh get secret "${CA_KEY_SECRET}" -o jsonpath='{.data.ca\.p12}')" ] \
+        && [ -n "$(fresh get secret "${CA_KEY_SECRET}" -o jsonpath='{.data.ca-p12-password}')" ] \
+        && [ "$(fresh get secret "${FULLNAME}-pki-complete" \
+            -o jsonpath='{.data.ca-key-retained}' | base64 -d)" = true ]; then
+    pass "a fresh install keeps the CA key by default"
+else
+    fail "a fresh install keeps the CA key by default"
+fi
+helm --kube-context "${CONTEXT}" -n "${FRESH_NAMESPACE}" uninstall "${RELEASE}" >/dev/null
+kubectl --context "${CONTEXT}" delete namespace "${FRESH_NAMESPACE}" --wait=false >/dev/null
 
 ### Users, a key and grants, from the toolbox ########################
 
@@ -550,11 +627,14 @@ expiring_listing() {
 in_toolbox mkdir -m 700 -p "${EXPIRING_HOME}" >/dev/null
 expiring_gpg --quick-gen-key 'Sigul expiry test <expiry@example.invalid>' \
     rsa2048 cert never >/dev/null
-EXPIRING_PRIMARY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec { print $10; exit }')"
+# The awk programs read the listing to its end rather than exit at the
+# first match: under pipefail, a writer still writing would then fail
+# with SIGPIPE and end the run.
+EXPIRING_PRIMARY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec && !n++ { print $10 }')"
 expiring_gpg --quick-add-key "${EXPIRING_PRIMARY}" rsa2048 sign \
     "seconds=${EXPIRING_LIFETIME}" >/dev/null
 EXPIRING_SUBKEY="$(expiring_listing | awk -F: -v rec="${FINGERPRINT_RECORD}" '$1 == rec { print $10 }' | sed -n 2p)"
-EXPIRES_AT="$(expiring_listing | awk -F: '$1 == "sub" { print $7; exit }')"
+EXPIRES_AT="$(expiring_listing | awk -F: '$1 == "sub" && !n++ { print $7 }')"
 EXPIRED_ON="$(date -u -d "@${EXPIRES_AT}" +%Y-%m-%dT%H:%M:%SZ)"
 expiring_gpg --yes --armor --output /workspace/expiring-key.asc \
     --export-secret-subkeys "${EXPIRING_SUBKEY}!" >/dev/null
@@ -814,6 +894,8 @@ if [ -n "${LARGE_TMP}" ]; then
     read -r tmp_below tmp_full 2>/dev/null < "${LARGE_TMP}/tmp-peak.full" || true
     # The request's own lines in the server's log: the first 'Signed
     # data' written since signing began, and the 'Request:' before it.
+    # awk reads the log to its end, so the exec writing it never meets
+    # a closed pipe.
     request_line=""
     signed_line=""
     {
@@ -823,7 +905,7 @@ if [ -n "${LARGE_TMP}" ]; then
         | awk -v skip="${log_lines_before:-0}" '
             NR <= skip { next }
             /Request:/ { request = $0 }
-            /Signed data/ { print request; print; signed = 1; exit }
+            /Signed data/ && !signed { print request; print; signed = 1 }
             END { if (!signed) print request }') || true
     # A request that failed returned no signature, and the bridge's
     # deadline is one way it fails: its times are those of the
