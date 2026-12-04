@@ -264,6 +264,12 @@ SEED_CASES: tuple[tuple[str | bytes, str], ...] = (
     (b"pw", "$6$abc"),
     (b"p\xc3\xa4ss", "$6$abc"),
     (b"pw", "xx"),
+    # Raised UnicodeDecodeError / UnicodeEncodeError before #229's fix.
+    (b"\xff", "$6$abc"),
+    (b"\xff", "xx"),
+    (b"\xed\xb2\x80", "$6$abc"),
+    ("\udcff", "$6$abc"),
+    ("p\udc80w", "xx"),
     ("x" * 4096, "$6$rounds=6000$" + "s" * 4096),
 )
 SEEDS: tuple[bytes, ...] = tuple(encode_input(w, s) for w, s in SEED_CASES)
