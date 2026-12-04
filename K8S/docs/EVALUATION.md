@@ -88,7 +88,7 @@ Consequences for Kubernetes:
 - Single private CA (`sigul-ca`), generated with `certutil` inside the
   bridge's NSS database by the one-shot `cert-init` container. The CA
   private key never leaves that NSS DB.
-- Leaf certs for bridge/server/client: RSA 4096, SHA-256,
+- Leaf certs for bridge/server/client: RSA 4096, SHA-384,
   `CN=${FQDN}` + one DNS SAN, EKU `serverAuth,clientAuth` (everything
   does mutual TLS), default 10-year validity. The chart's PKI bootstrap
   signs with SHA-384 instead; an existing chart trust domain keeps its
