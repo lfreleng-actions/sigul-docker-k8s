@@ -245,7 +245,7 @@ generate_ca_certificate() {
         -k rsa \
         -g "${KEY_SIZE}" \
         -z "${NOISE_FILE}" \
-        -Z SHA256 \
+        -Z SHA384 \
         -v "${VALIDITY_MONTHS}" \
         -d "sql:${NSS_DB_DIR}" \
         -f "${NSS_PASSWORD_FILE}" \
@@ -459,7 +459,7 @@ generate_component_certificate() {
         -k rsa \
         -g "${KEY_SIZE}" \
         -z "${NOISE_FILE}" \
-        -Z SHA256 \
+        -Z SHA384 \
         -v "${VALIDITY_MONTHS}" \
         -d "sql:${NSS_DB_DIR}" \
         -f "${NSS_PASSWORD_FILE}" \

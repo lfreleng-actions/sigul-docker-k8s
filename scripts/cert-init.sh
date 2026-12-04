@@ -71,6 +71,7 @@ readonly CLIENT_CERT_NICKNAME="sigul-client-cert"
 
 # Certificate generation parameters
 readonly KEY_SIZE=4096
+readonly SIGNATURE_HASH=SHA384
 readonly CA_SERIAL=1
 readonly CERT_SERIAL_BRIDGE=2
 readonly CERT_SERIAL_SERVER=3
@@ -308,6 +309,7 @@ generate_ca_certificate() {
         -m "${CA_SERIAL}" \
         -v "${validity_days}" \
         -g "${KEY_SIZE}" \
+        -Z "${SIGNATURE_HASH}" \
         -z "${noise_file}" \
         -f "${password_file}" \
         --keyUsage certSigning,crlSigning \
@@ -346,6 +348,7 @@ generate_component_certificate() {
         -m "${serial}" \
         -v "${validity_days}" \
         -g "${KEY_SIZE}" \
+        -Z "${SIGNATURE_HASH}" \
         -z "${noise_file}" \
         -f "${password_file}" \
         --keyUsage digitalSignature,keyEncipherment \
