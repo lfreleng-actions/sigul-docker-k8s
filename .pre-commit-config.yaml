@@ -159,10 +159,11 @@ repos:
         # - include: the same directories as the args below. tests/ and
         #   scripts/ hold only shell; test/fixtures/ holds no Python.
         # - executionEnvironments: each root is also the import root for
-        #   its files (the chart scripts import their siblings; the
-        #   harness runs as `python -m harness` from soak/). Chart
-        #   scripts, crypt_compat.py and test/ run only inside the
-        #   Fedora 45 images, so are checked at Python 3.15.
+        #   its files (the chart scripts import their siblings, as does
+        #   pin-chart-images.py; the harness runs as `python -m harness`
+        #   from soak/). Chart scripts, crypt_compat.py and test/ run
+        #   only inside the Fedora 45 images, so are checked at Python
+        #   3.15.
         # - reportMissingImports off for test/ only: those scripts run
         #   inside the images and import Sigul's own modules (not on
         #   PyPI) and python-nss-ng (Linux manylinux_2_38 wheels only,
