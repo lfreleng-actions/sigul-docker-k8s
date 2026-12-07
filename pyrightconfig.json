@@ -18,6 +18,9 @@
       "pythonVersion": "3.15"
     },
     {
+      "root": "build-scripts"
+    },
+    {
       "root": "soak"
     },
     {

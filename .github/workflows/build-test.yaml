@@ -1861,6 +1861,10 @@ jobs:
           # plain decimal integers from --set and from a values file,
           # and a value that is not a positive integer fails.
           python3 test/test_chart_large_file_limits.py
+          # The release rewrites the chart's image pins with this
+          # script, and no pull-request job runs it otherwise. A
+          # component whose block appears twice must be refused.
+          python3 test/test_pin_chart_images.py
           # The kind test collects its diagnostics only when it fails
           # or signs a large file, so a passing pull-request run below
           # never exercises the collector. This runs it against
