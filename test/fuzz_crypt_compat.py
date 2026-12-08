@@ -282,6 +282,9 @@ SEED_CASES: tuple[tuple[str | bytes, str], ...] = (
     (b"\xed\xb2\x80", "$6$abc"),
     ("\udcff", "$6$abc"),
     ("p\udc80w", "xx"),
+    # Hashed with 6000 rounds, not the default, before #229's fix.
+    ("pw", "$6$rounds=6000=1$abc"),
+    ("pw", "$6$rounds=6000="),
     ("x" * 4096, "$6$rounds=6000$" + "s" * 4096),
 )
 SEEDS: tuple[bytes, ...] = tuple(encode_input(w, s) for w, s in SEED_CASES)

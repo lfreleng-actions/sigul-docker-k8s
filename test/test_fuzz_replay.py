@@ -212,6 +212,13 @@ def crypt_regressions() -> None:
         as_bytes == as_str and fc.STUB.calls[0][2] == fc.STUB.calls[1][2],
         "same result, same secret",
     )
+    fc.STUB.calls.clear()
+    _ = fc.CRYPT("pw", "$6$rounds=6000=1$abc")
+    check(
+        "crypt: a rounds field that is not a number means 5000",
+        [call[0] for call in fc.STUB.calls] == [fc.DEFAULT_ROUNDS],
+        "rounds=6000=1 hashes with the default rounds",
+    )
 
 
 def main() -> int:

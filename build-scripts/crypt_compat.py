@@ -92,7 +92,8 @@ def crypt(word: str | bytes, salt: str) -> str:
 
     # Check if rounds are specified
     if parts[2].startswith("rounds="):
-        rounds_str = parts[2].split("=")[1]
+        # N is the whole field, so "rounds=6000=1" is not a number.
+        rounds_str = parts[2][len("rounds=") :]
         try:
             rounds = int(rounds_str)
         except ValueError:
