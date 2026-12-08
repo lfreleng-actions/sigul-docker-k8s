@@ -508,6 +508,32 @@ The `scripts/run-integration-tests.sh` script includes these tests:
 - Certificate validation
 - NSS database validation
 
+### Fuzz Harnesses
+
+Atheris harnesses under `test/` check documented contracts of the
+Python that parses input someone else supplied:
+
+- `test/fuzz_crypt_compat.py`: `crypt()` in
+  `build-scripts/crypt_compat.py`, against a stub `passlib`. Any
+  password and salt return a `str` without raising; a placeholder
+  salt gives a deterministic non-crypt string; a `$6$` salt hashes
+  with the rounds and salt it names, and a stored hash verifies its
+  own password.
+
+The organisation's daily fuzz job finds each harness by its
+`import atheris` line and runs it; this repository carries no fuzz
+workflow. To fuzz by hand on Linux x86_64 with CPython 3.12 to 3.14:
+
+```bash
+pip install atheris
+python test/fuzz_crypt_compat.py -max_total_time=60
+python test/fuzz_crypt_compat.py crash-<hash>   # replay one input
+```
+
+With no arguments a harness fuzzes from its built-in seeds.
+`python3 test/test_fuzz_replay.py` replays every seed without Atheris
+and checks that each oracle rejects a planted wrong result.
+
 ---
 
 ## Maintenance

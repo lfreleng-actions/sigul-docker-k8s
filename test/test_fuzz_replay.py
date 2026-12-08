@@ -1,0 +1,200 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: 2026 The Linux Foundation
+#
+# Replays the fuzz harnesses' seeds without Atheris (#229).
+#
+# Each harness under test/ (fuzz_*.py) checks a documented contract;
+# the central fuzz job runs them under Atheris. This script runs every
+# seed through each harness's check, and shows each oracle rejecting a
+# deliberately wrong result, so an oracle that would pass anything
+# fails here.
+#
+#   python3 test/test_fuzz_replay.py
+#
+# Labels and details name properties only: nothing derived from a
+# password or salt is printed.
+
+from __future__ import annotations
+
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import fuzz_crypt_compat as fc  # noqa: E402
+
+FAILURES: list[str] = []
+
+
+def check(label: str, ok: bool, detail: str) -> None:
+    print(f"{'PASS' if ok else 'FAIL'}  {label}: {detail}")
+    if not ok:
+        FAILURES.append(label)
+
+
+def replay(name: str, seeds: tuple[bytes, ...], fn: Callable[[bytes], None]) -> None:
+    """Run every seed through ``fn``; any exception fails that seed."""
+    failed: list[int] = []
+    for index, seed in enumerate(seeds):
+        try:
+            fn(seed)
+        except Exception as error:  # noqa: BLE001 - report every failing seed
+            print(f"  seed {index}: {type(error).__name__}")
+            failed.append(index)
+    check(
+        f"{name}: every seed holds",
+        not failed,
+        f"{len(seeds)} seeds, failing: {failed or 'none'}",
+    )
+
+
+def rejects(label: str, fn: Callable[[], None]) -> None:
+    """The oracle call ``fn`` must raise AssertionError."""
+    try:
+        fn()
+    except AssertionError:
+        check(label, True, "oracle rejected it")
+        return
+    check(label, False, "oracle accepted a wrong result")
+
+
+def accepts(label: str, fn: Callable[[], None]) -> None:
+    """The oracle call ``fn`` must return."""
+    try:
+        fn()
+    except AssertionError as error:
+        check(label, False, f"oracle refused a right result: {error}")
+        return
+    check(label, True, "oracle accepted it")
+
+
+def crypt_controls() -> None:
+    """Each crypt() oracle property rejects a wrong result."""
+    real = fc.CRYPT
+    placeholder = "xx"
+    sha = "$6$rounds=6000$abc"
+
+    def run(word: str | bytes, salt: str) -> tuple[str, list[fc.Call]]:
+        fc.STUB.calls.clear()
+        result = real(word, salt)
+        return result, list(fc.STUB.calls)
+
+    p_result, p_calls = run("pw", placeholder)
+    s_result, s_calls = run("pw", sha)
+    rounds, salt_value, secret = s_calls[0]
+
+    accepts(
+        "crypt: the real placeholder result",
+        lambda: fc.verify_crypt("pw", placeholder, p_result, p_calls, real),
+    )
+    accepts(
+        "crypt: the real $6$ result",
+        lambda: fc.verify_crypt("pw", sha, s_result, s_calls, real),
+    )
+    rejects(
+        "crypt: a result that is not a str",
+        lambda: fc.verify_crypt("pw", sha, s_result.encode(), s_calls, real),
+    )
+    rejects(
+        "crypt: a placeholder result equal to the salt",
+        lambda: fc.verify_crypt(
+            "pw", placeholder, placeholder, p_calls, lambda w, s: placeholder
+        ),
+    )
+    rejects(
+        "crypt: a placeholder result shaped like a crypt hash",
+        lambda: fc.verify_crypt(
+            "pw", placeholder, "$6$x", p_calls, lambda w, s: "$6$x"
+        ),
+    )
+    rejects(
+        "crypt: a placeholder result in the DES alphabet",
+        lambda: fc.verify_crypt(
+            "pw", placeholder, "abcdefghijklm", p_calls, lambda w, s: "abcdefghijklm"
+        ),
+    )
+    rejects(
+        "crypt: an empty placeholder result",
+        lambda: fc.verify_crypt("pw", placeholder, "", p_calls, lambda w, s: ""),
+    )
+    rejects(
+        "crypt: a placeholder salt that reached the hash",
+        lambda: fc.verify_crypt("pw", placeholder, p_result, s_calls, real),
+    )
+    counter = iter(range(1_000_000))
+    rejects(
+        "crypt: a placeholder result that changes between calls",
+        lambda: fc.verify_crypt(
+            "pw", placeholder, p_result, p_calls, lambda w, s: f"!{next(counter)}"
+        ),
+    )
+    rejects(
+        "crypt: a $6$ salt that never reached the hash",
+        lambda: fc.verify_crypt("pw", sha, s_result, [], real),
+    )
+    rejects(
+        "crypt: a $6$ salt hashed twice",
+        lambda: fc.verify_crypt("pw", sha, s_result, s_calls * 2, real),
+    )
+    rejects(
+        "crypt: the default rounds where the salt names 6000",
+        lambda: fc.verify_crypt(
+            "pw", sha, s_result, [(fc.DEFAULT_ROUNDS, salt_value, secret)], real
+        ),
+    )
+    rejects(
+        "crypt: rounds of True where the salt names 1",
+        lambda: fc.verify_crypt(
+            "pw",
+            "$6$rounds=1$abc",
+            fc.stub_hash(1, "abc", b"pw"),
+            [(True, "abc", b"pw")],
+            real,
+        ),
+    )
+    rejects(
+        "crypt: a salt value other than the one named",
+        lambda: fc.verify_crypt(
+            "pw", sha, s_result, [(rounds, salt_value + "x", secret)], real
+        ),
+    )
+    rejects(
+        "crypt: a password other than the one given",
+        lambda: fc.verify_crypt(
+            "pw", sha, s_result, [(rounds, salt_value, b"pW")], real
+        ),
+    )
+    rejects(
+        "crypt: a result other than the hash's",
+        lambda: fc.verify_crypt("pw", sha, s_result + "x", s_calls, real),
+    )
+    rejects(
+        "crypt: a $6$ result that changes between calls",
+        lambda: fc.verify_crypt("pw", sha, s_result, s_calls, lambda w, s: "$6$y"),
+    )
+
+    def no_round_trip(_word: str | bytes, salt: str) -> str:
+        return s_result if salt == sha else "$6$other"
+
+    rejects(
+        "crypt: a stored hash that does not verify its password",
+        lambda: fc.verify_crypt("pw", sha, s_result, s_calls, no_round_trip),
+    )
+
+
+def main() -> int:
+    replay("crypt_compat", fc.SEEDS, fc.check)
+    crypt_controls()
+
+    if FAILURES:
+        print(f"\n{len(FAILURES)} check(s) failed:")
+        for label in FAILURES:
+            print(f"  - {label}")
+        return 1
+    print("\nAll checks passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
