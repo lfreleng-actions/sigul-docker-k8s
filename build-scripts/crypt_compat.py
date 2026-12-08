@@ -38,7 +38,8 @@ def crypt(word: str | bytes, salt: str) -> str:
 
     Returns:
         The hashed password string in crypt format, or - for
-        placeholder/invalid salts - a deterministic non-crypt
+        placeholder/invalid salts, and for a password or salt
+        the SHA-512 backend refuses - a deterministic non-crypt
         string that will never equal a real crypt result and
         will never equal the salt itself.  This mirrors the
         POSIX ``crypt(3)`` contract that some libcs implement
@@ -108,6 +109,15 @@ def crypt(word: str | bytes, salt: str) -> str:
     # types-passlib leaves the handler mixins' using() unannotated,
     # so the chain below stays Unknown to the type checker;
     # suppressed here rather than repo-wide.
-    return sha512_crypt.using(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
-        rounds=rounds, salt=salt_value
-    ).hash(secret)
+    # passlib raises ValueError for input it refuses: a password with a
+    # NUL byte or longer than 4096 (characters for a str, bytes for
+    # bytes), rounds outside 1000-999999999, or a salt over 16
+    # characters or outside [./0-9A-Za-z].  Such input can
+    # match no stored hash, so return non-matching garbage, as above,
+    # rather than crash the request handler.
+    try:
+        return sha512_crypt.using(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
+            rounds=rounds, salt=salt_value
+        ).hash(secret)
+    except ValueError:
+        return "!" + salt + "!invalid-crypt-salt"

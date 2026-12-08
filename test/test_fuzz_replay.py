@@ -16,9 +16,13 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import sys
+import types
 from collections.abc import Callable
 from pathlib import Path
+from typing import Protocol, cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -187,6 +191,57 @@ def crypt_controls() -> None:
         "crypt: a stored hash that does not verify its password",
         lambda: fc.verify_crypt("pw", sha, s_result, s_calls, no_round_trip),
     )
+    rejects(
+        "crypt: an accepted password that reached the hash as None",
+        lambda: fc.verify_crypt(
+            "pw", sha, s_result, [(rounds, salt_value, None)], real
+        ),
+    )
+    rejects(
+        "crypt: garbage for a password the backend accepts",
+        lambda: fc.verify_crypt("pw", sha, "!" + sha, s_calls, lambda w, s: "!" + sha),
+    )
+
+    nul = b"p\x00w"
+    n_result, n_calls = run(nul, sha)
+    bad_rounds = "$6$rounds=999$abc"
+    r_result, r_calls = run("pw", bad_rounds)
+    accepts(
+        "crypt: the real result for a refused password",
+        lambda: fc.verify_crypt(nul, sha, n_result, n_calls, real),
+    )
+    accepts(
+        "crypt: the real result for refused rounds",
+        lambda: fc.verify_crypt("pw", bad_rounds, r_result, r_calls, real),
+    )
+    hashed = fc.stub_hash(rounds, salt_value, nul)
+    rejects(
+        "crypt: a hash for a password the backend refuses",
+        lambda: fc.verify_crypt(nul, sha, hashed, n_calls, lambda w, s: hashed),
+    )
+    rejects(
+        "crypt: a refused password's result equal to the salt",
+        lambda: fc.verify_crypt(nul, sha, sha, n_calls, lambda w, s: sha),
+    )
+    rejects(
+        "crypt: a refused password's result that changes between calls",
+        lambda: fc.verify_crypt(
+            nul, sha, n_result, n_calls, lambda w, s: f"!{next(counter)}"
+        ),
+    )
+    r_hashed = fc.stub_hash(999, "abc", b"pw")
+    rejects(
+        "crypt: a hash for rounds the backend refuses",
+        lambda: fc.verify_crypt(
+            "pw", bad_rounds, r_hashed, r_calls, lambda w, s: r_hashed
+        ),
+    )
+    rejects(
+        "crypt: refused rounds whose result equals the salt",
+        lambda: fc.verify_crypt(
+            "pw", bad_rounds, bad_rounds, r_calls, lambda w, s: bad_rounds
+        ),
+    )
 
 
 def crypt_regressions() -> None:
@@ -219,12 +274,138 @@ def crypt_regressions() -> None:
         [call[0] for call in fc.STUB.calls] == [fc.DEFAULT_ROUNDS],
         "rounds=6000=1 hashes with the default rounds",
     )
+    for label, word, salt in (
+        ("a password with a NUL byte", b"p\x00w", "$6$abc"),
+        ("a password over 4096 characters", "x" * 4097, "$6$abc"),
+        ("a password over 4096 two-byte characters", "\u00e4" * 4097, "$6$abc"),
+        ("rounds below 1000", "pw", "$6$rounds=-1$abc"),
+        ("a salt over 16 characters", "pw", "$6$" + "a" * 17),
+        ("a salt outside [./0-9A-Za-z]", "pw", "$6$a!c"),
+    ):
+        name = f"crypt: {label} returns non-crypt garbage"
+        try:
+            result = fc.CRYPT(word, salt)
+        except ValueError:
+            check(name, False, "ValueError")
+            continue
+        check(
+            name,
+            type(result) is str
+            and result[:1] not in fc.CRYPT_FIRST_CHARS
+            and result != salt,
+            "no exception, no crypt-shaped result",
+        )
+
+    for label, word in (
+        ("4096 two-byte characters", "\u00e4" * 4096),
+        ("4096 two-byte characters as UTF-8 bytes", ("\u00e4" * 4096).encode()),
+    ):
+        result = fc.CRYPT(word, "$6$abc")
+        check(
+            f"crypt: {label} hash and verify",
+            result.startswith(fc.SHA512_PREFIX) and fc.CRYPT(word, result) == result,
+            "passlib counts a str in characters",
+        )
+
+
+class Hasher(Protocol):
+    def hash(self, secret: str | bytes) -> str: ...
+
+
+class Backend(Protocol):
+    def using(self, *, rounds: int, salt: str) -> Hasher: ...
+
+
+def load_real_crypt() -> tuple[fc.CryptFn, Backend] | None:
+    """crypt() bound to the real passlib, or None where it is absent."""
+    stubs: dict[str, types.ModuleType] = {
+        name: sys.modules.pop(name)
+        for name in ("passlib", "passlib.hash")
+        if name in sys.modules
+    }
+    try:
+        try:
+            passlib_hash = importlib.import_module("passlib.hash")
+        except ImportError:
+            return None
+        spec = importlib.util.spec_from_file_location(
+            "crypt_compat_real", fc.MODULE_PATH
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {fc.MODULE_PATH}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return (
+            cast("fc.CryptFn", module.crypt),
+            cast("Backend", passlib_hash.sha512_crypt),
+        )
+    finally:
+        sys.modules.update(stubs)
+
+
+def real_backend() -> None:
+    """Check the stub's refusals and every seed against real passlib.
+
+    The images pin passlib (build-scripts/requirements/sigul.txt); the
+    replay needs no passlib, so this runs only where one is installed.
+    """
+    loaded = load_real_crypt()
+    if loaded is None:
+        print("SKIP  crypt: real passlib: not installed")
+        return
+    real_crypt, backend = loaded
+    disagree: list[int] = []
+    failed: list[int] = []
+    for index, (word, salt) in enumerate(fc.SEED_CASES):
+        refused = False
+        if salt.startswith(fc.SHA512_PREFIX):
+            rounds, salt_value = fc.expected_sha512_call(salt)
+            want = fc.expected_secret(word)
+            secret = (
+                want if want is not None else str(word).encode("utf-8", "surrogatepass")
+            )
+            try:
+                _ = backend.using(rounds=rounds, salt=salt_value).hash(secret)
+            except ValueError:
+                refused = True
+            stub_refused = fc.params_refused(rounds, salt_value) or fc.secret_refused(
+                secret
+            )
+            if refused != stub_refused:
+                disagree.append(index)
+        try:
+            result = real_crypt(word, salt)
+        except Exception as error:  # noqa: BLE001 - report every failing seed
+            print(f"  seed {index}: {type(error).__name__}")
+            failed.append(index)
+            continue
+        if type(result) is not str or result == salt:
+            failed.append(index)
+        elif salt.startswith(fc.SHA512_PREFIX) and not refused:
+            if (
+                not result.startswith(fc.SHA512_PREFIX)
+                or real_crypt(word, result) != result
+            ):
+                failed.append(index)
+        elif result[:1] in fc.CRYPT_FIRST_CHARS:
+            failed.append(index)
+    check(
+        "crypt: the stub refuses what real passlib refuses",
+        not disagree,
+        f"{len(fc.SEED_CASES)} seeds, disagreeing: {disagree or 'none'}",
+    )
+    check(
+        "crypt: every seed holds against real passlib",
+        not failed,
+        f"{len(fc.SEED_CASES)} seeds, failing: {failed or 'none'}",
+    )
 
 
 def main() -> int:
     replay("crypt_compat", fc.SEEDS, fc.check)
     crypt_controls()
     crypt_regressions()
+    real_backend()
 
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) failed:")

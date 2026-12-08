@@ -514,11 +514,13 @@ Atheris harnesses under `test/` check documented contracts of the
 Python that parses input someone else supplied:
 
 - `test/fuzz_crypt_compat.py`: `crypt()` in
-  `build-scripts/crypt_compat.py`, against a stub `passlib`. Any
-  password and salt return a `str` without raising; a placeholder
-  salt gives a deterministic non-crypt string; a `$6$` salt hashes
-  with the rounds and salt it names, and a stored hash verifies its
-  own password.
+  `build-scripts/crypt_compat.py`, against a stub `passlib` that
+  refuses what passlib 1.9.5 refuses. Any password and salt return a
+  `str` without raising; a placeholder salt, or a password or salt
+  passlib refuses, gives a deterministic non-crypt string; a `$6$`
+  salt hashes with the rounds and salt it names, a password with a
+  UTF-8 form reaches passlib as a `str`, which passlib measures in
+  characters, and a stored hash verifies its own password.
 
 The organisation's daily fuzz job finds each harness by its
 `import atheris` line and runs it; this repository carries no fuzz
@@ -532,7 +534,9 @@ python test/fuzz_crypt_compat.py crash-<hash>   # replay one input
 
 With no arguments a harness fuzzes from its built-in seeds.
 `python3 test/test_fuzz_replay.py` replays every seed without Atheris
-and checks that each oracle rejects a planted wrong result.
+and checks that each oracle rejects a planted wrong result. Where it
+can import a real passlib, it also checks the stub refuses the same
+seeds passlib does, and replays every seed through it.
 
 ---
 

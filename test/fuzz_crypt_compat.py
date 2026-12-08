@@ -24,9 +24,15 @@
 # hash is asked for, and formats its result as SHA-crypt does
 # (`$6$[rounds=N$]salt$hash`, `rounds=` omitted at 5000), so a stored
 # hash can be fed back in as the salt. It records the secret as given,
-# str or bytes, since passlib measures a str in characters, and hashes
-# a str as strict UTF-8, as passlib does. It does not model passlib's own salt
-# alphabet, salt length, rounds range or NUL-byte refusals.
+# str or bytes, and hashes a str as strict UTF-8, as passlib does. It
+# refuses with ValueError what the images' passlib 1.9.5 refuses:
+# using() rounds outside 1000-999999999 or a salt over 16 characters
+# or outside [./0-9A-Za-z]; hash() a password with a NUL byte or over
+# 4096 long, counted as passlib counts it, before encoding: characters
+# for a str, bytes for bytes. crypt() must answer refused input with a
+# non-crypt string, as for a placeholder salt.
+# test/test_fuzz_replay.py checks these refusals against the real
+# passlib where it is installed.
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false
 # pyright: reportUnknownArgumentType=false, reportAny=false
@@ -54,9 +60,39 @@ ROUNDS_PREFIX = "rounds="
 # or a character of the DES salt alphabet.
 CRYPT_FIRST_CHARS = frozenset(string.ascii_letters + string.digits + "./$_")
 
-# One recorded call to the stub: rounds, salt, and the secret as given.
-Call = tuple[int, str, str | bytes]
+# What passlib 1.9.5's sha512_crypt accepts. MAX_SECRET_LEN is len()
+# of the secret as given: characters for a str, bytes for bytes.
+MIN_ROUNDS = 1000
+MAX_ROUNDS = 999_999_999
+MAX_SALT_CHARS = 16
+SALT_CHARS = frozenset(string.ascii_letters + string.digits + "./")
+MAX_SECRET_LEN = 4096
+
+# One recorded call to the stub: rounds, salt, and the secret as given,
+# or None where using() refused the rounds or salt before hash() ran.
+Call = tuple[int, str, str | bytes | None]
 CryptFn = Callable[[str | bytes, str], str]
+
+
+def params_refused(rounds: int, salt: str) -> bool:
+    """Whether passlib's ``using()`` refuses these rounds and salt."""
+    return (
+        not MIN_ROUNDS <= rounds <= MAX_ROUNDS
+        or len(salt) > MAX_SALT_CHARS
+        or not SALT_CHARS.issuperset(salt)
+    )
+
+
+def secret_refused(secret: str | bytes) -> bool:
+    """Whether passlib's ``hash()`` refuses this password.
+
+    passlib checks the length before it encodes a str, so a str is
+    measured in characters; the NUL check sees the encoded bytes.
+    """
+    data = (
+        secret.encode("utf-8", "surrogatepass") if isinstance(secret, str) else secret
+    )
+    return b"\x00" in data or len(secret) > MAX_SECRET_LEN
 
 
 def stub_hash(rounds: int, salt: str, secret: str | bytes) -> str:
@@ -84,6 +120,8 @@ class StubHasher:
         """Hash ``secret``, encoding a str as strict UTF-8 as passlib does."""
         data = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
         self._calls.append((self._rounds, self._salt, secret))
+        if secret_refused(secret):
+            raise ValueError("stub sha512_crypt refuses this password")
         return stub_hash(self._rounds, self._salt, data)
 
 
@@ -94,7 +132,10 @@ class StubSha512Crypt:
         self.calls: list[Call] = []
 
     def using(self, *, rounds: int, salt: str) -> StubHasher:
-        """Bind rounds and salt, as passlib's ``using()`` does."""
+        """Bind rounds and salt, refusing what passlib's ``using()`` does."""
+        if params_refused(rounds, salt):
+            self.calls.append((rounds, salt, None))
+            raise ValueError("stub sha512_crypt refuses these rounds or salt")
         return StubHasher(self.calls, rounds, salt)
 
 
@@ -190,6 +231,18 @@ def expected_secret(word: str | bytes) -> str | bytes | None:
         return None
 
 
+def verify_garbage(
+    word: str | bytes, salt: str, result: str, crypt_fn: CryptFn, kind: str
+) -> None:
+    """The non-crypt result a placeholder salt or refused input gets."""
+    if result == salt:
+        raise AssertionError(f"{kind} result equals the salt")
+    if not result or result[0] in CRYPT_FIRST_CHARS:
+        raise AssertionError(f"{kind} result could be a crypt hash")
+    if crypt_fn(word, salt) != result:
+        raise AssertionError(f"{kind} result is not deterministic")
+
+
 def verify_crypt(
     word: str | bytes,
     salt: str,
@@ -209,12 +262,7 @@ def verify_crypt(
     if not salt.startswith(SHA512_PREFIX):
         if calls:
             raise AssertionError("placeholder salt reached the SHA-512 hash")
-        if result == salt:
-            raise AssertionError("placeholder result equals the salt")
-        if not result or result[0] in CRYPT_FIRST_CHARS:
-            raise AssertionError("placeholder result could be a crypt hash")
-        if crypt_fn(word, salt) != result:
-            raise AssertionError("placeholder result is not deterministic")
+        verify_garbage(word, salt, result, crypt_fn, "placeholder")
         return
 
     if len(calls) != 1:
@@ -225,18 +273,24 @@ def verify_crypt(
         raise AssertionError("hash used rounds the salt does not name")
     if salt_value != want_salt:
         raise AssertionError("hash used a salt the salt string does not name")
+    if params_refused(want_rounds, want_salt):
+        verify_garbage(word, salt, result, crypt_fn, "refused rounds or salt")
+        return
+    if secret is None:
+        raise AssertionError("hash was not given the password")
     want_secret = expected_secret(word)
     if want_secret is not None and (
         type(secret) is not type(want_secret) or secret != want_secret
     ):
         raise AssertionError("hash was not given the password as it should be")
+    if secret_refused(secret):
+        verify_garbage(word, salt, result, crypt_fn, "refused password")
+        return
     if result != stub_hash(want_rounds, want_salt, secret):
         raise AssertionError("crypt() did not return the hash unchanged")
     if crypt_fn(word, salt) != result:
         raise AssertionError("$6$ result is not deterministic")
-    # A salt value starting "rounds=" would read back as a rounds field;
-    # passlib refuses "=" in a salt, so it never stores such a hash.
-    if not want_salt.startswith(ROUNDS_PREFIX) and crypt_fn(word, result) != result:
+    if crypt_fn(word, result) != result:
         raise AssertionError("a stored hash does not verify its own password")
 
 
@@ -286,6 +340,29 @@ SEED_CASES: tuple[tuple[str | bytes, str], ...] = (
     ("pw", "$6$rounds=6000=1$abc"),
     ("pw", "$6$rounds=6000="),
     ("x" * 4096, "$6$rounds=6000$" + "s" * 4096),
+    # passlib refuses these; crypt() raised ValueError before #229's fix.
+    (b"p\x00w", "$6$abc"),
+    ("p\x00w", "$6$abc"),
+    ("\x00", "xx"),
+    ("x" * MAX_SECRET_LEN, "$6$abc"),
+    ("x" * (MAX_SECRET_LEN + 1), "$6$abc"),
+    ("x" * (MAX_SECRET_LEN + 1), _STORED),
+    # passlib counts a str in characters: the first three hash, and
+    # would be refused were the str handed over as UTF-8 bytes.
+    ("\u00e4" * MAX_SECRET_LEN, "$6$abc"),
+    (("\u00e4" * MAX_SECRET_LEN).encode(), "$6$abc"),
+    ("\u2603" * 3000, _STORED),
+    ("\u00e4" * (MAX_SECRET_LEN + 1), "$6$abc"),
+    ("\udcff" * 2049, "$6$abc"),
+    ("pw", f"$6$rounds={MIN_ROUNDS}$abc"),
+    ("pw", f"$6$rounds={MIN_ROUNDS - 1}$abc"),
+    ("pw", f"$6$rounds={MAX_ROUNDS + 1}$abc"),
+    ("pw", "$6$" + "a" * MAX_SALT_CHARS),
+    ("pw", "$6$" + "a" * (MAX_SALT_CHARS + 1)),
+    ("pw", "$6$a!c"),
+    ("pw", "$6$\u00e4bc"),
+    ("pw", "$6$\udcff"),
+    ("pw", "$6$rounds=6000$rounds=7000"),
 )
 SEEDS: tuple[bytes, ...] = tuple(encode_input(w, s) for w, s in SEED_CASES)
 
