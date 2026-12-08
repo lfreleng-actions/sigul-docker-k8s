@@ -44,9 +44,25 @@ def crypt(word: str | bytes, salt: str) -> str:
         POSIX ``crypt(3)`` contract that some libcs implement
         (return non-matching garbage rather than raising).
     """
-    # Convert bytes to string if needed
+    # passlib checks a password's length before it encodes a str, so a
+    # str is measured in characters and bytes in bytes.  Hand it a str
+    # wherever the password has a UTF-8 form, as before, so a password
+    # it accepted still hashes.  Fall back to bytes only where there is
+    # none: bytes that are not UTF-8 go as given, and a str holding a
+    # lone surrogate, which passlib's strict UTF-8 encode would raise
+    # on, is encoded with surrogatepass.  Neither may raise.
+    secret: str | bytes
     if isinstance(word, bytes):
-        word = word.decode("utf-8")
+        try:
+            secret = word.decode("utf-8")
+        except UnicodeDecodeError:
+            secret = word
+    else:
+        try:
+            _ = word.encode("utf-8")
+            secret = word
+        except UnicodeEncodeError:
+            secret = word.encode("utf-8", "surrogatepass")
 
     # Tolerate non-SHA-512 salts the way POSIX crypt(3) does.
     # Sigul's authenticate_admin uses crypt(password, 'xx') as a
@@ -93,4 +109,4 @@ def crypt(word: str | bytes, salt: str) -> str:
     # suppressed here rather than repo-wide.
     return sha512_crypt.using(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
         rounds=rounds, salt=salt_value
-    ).hash(word)
+    ).hash(secret)

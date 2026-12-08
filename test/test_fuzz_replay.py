@@ -162,7 +162,13 @@ def crypt_controls() -> None:
     rejects(
         "crypt: a password other than the one given",
         lambda: fc.verify_crypt(
-            "pw", sha, s_result, [(rounds, salt_value, b"pW")], real
+            "pw", sha, s_result, [(rounds, salt_value, "pW")], real
+        ),
+    )
+    rejects(
+        "crypt: a str password handed to the hash as bytes",
+        lambda: fc.verify_crypt(
+            "pw", sha, s_result, [(rounds, salt_value, b"pw")], real
         ),
     )
     rejects(
@@ -183,9 +189,35 @@ def crypt_controls() -> None:
     )
 
 
+def crypt_regressions() -> None:
+    """Inputs the harness found raising before they were fixed."""
+    for label, word in (
+        ("bytes that are not UTF-8", b"\xff"),
+        ("a str with a lone surrogate", "\udcff"),
+    ):
+        fc.STUB.calls.clear()
+        for kind, salt in (("a placeholder", "xx"), ("a $6$", "$6$abc")):
+            name = f"crypt: {label} with {kind} salt does not raise"
+            try:
+                result = fc.CRYPT(word, salt)
+            except UnicodeError:
+                check(name, False, "UnicodeError")
+                continue
+            check(name, type(result) is str, "returns a str")
+    fc.STUB.calls.clear()
+    as_bytes = fc.CRYPT(b"p\xc3\xa4ss", "$6$abc")
+    as_str = fc.CRYPT("p\u00e4ss", "$6$abc")
+    check(
+        "crypt: UTF-8 bytes hash as their decoded str did",
+        as_bytes == as_str and fc.STUB.calls[0][2] == fc.STUB.calls[1][2],
+        "same result, same secret",
+    )
+
+
 def main() -> int:
     replay("crypt_compat", fc.SEEDS, fc.check)
     crypt_controls()
+    crypt_regressions()
 
     if FAILURES:
         print(f"\n{len(FAILURES)} check(s) failed:")

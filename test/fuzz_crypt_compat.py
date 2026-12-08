@@ -23,8 +23,9 @@
 # stands in for it. The stub records the rounds, salt and secret each
 # hash is asked for, and formats its result as SHA-crypt does
 # (`$6$[rounds=N$]salt$hash`, `rounds=` omitted at 5000), so a stored
-# hash can be fed back in as the salt. Like passlib, it encodes a str
-# secret as strict UTF-8. It does not model passlib's own salt
+# hash can be fed back in as the salt. It records the secret as given,
+# str or bytes, since passlib measures a str in characters, and hashes
+# a str as strict UTF-8, as passlib does. It does not model passlib's own salt
 # alphabet, salt length, rounds range or NUL-byte refusals.
 
 # pyright: reportUnknownMemberType=false, reportUnknownVariableType=false
@@ -53,19 +54,19 @@ ROUNDS_PREFIX = "rounds="
 # or a character of the DES salt alphabet.
 CRYPT_FIRST_CHARS = frozenset(string.ascii_letters + string.digits + "./$_")
 
-# One recorded call to the stub: rounds, salt, secret as bytes.
-Call = tuple[int, str, bytes]
+# One recorded call to the stub: rounds, salt, and the secret as given.
+Call = tuple[int, str, str | bytes]
 CryptFn = Callable[[str | bytes, str], str]
 
 
-def stub_hash(rounds: int, salt: str, secret: bytes) -> str:
+def stub_hash(rounds: int, salt: str, secret: str | bytes) -> str:
     """Format a SHA-crypt-shaped string for the stub's inputs."""
     digest = hashlib.sha512(
         str(rounds).encode("ascii")
         + b"$"
         + salt.encode("utf-8", "surrogatepass")
         + b"$"
-        + secret
+        + (secret.encode("utf-8") if isinstance(secret, str) else secret)
     ).hexdigest()
     rounds_field = "" if rounds == DEFAULT_ROUNDS else f"{ROUNDS_PREFIX}{rounds}$"
     return f"{SHA512_PREFIX}{rounds_field}{salt}${digest}"
@@ -82,7 +83,7 @@ class StubHasher:
     def hash(self, secret: str | bytes) -> str:
         """Hash ``secret``, encoding a str as strict UTF-8 as passlib does."""
         data = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
-        self._calls.append((self._rounds, self._salt, data))
+        self._calls.append((self._rounds, self._salt, secret))
         return stub_hash(self._rounds, self._salt, data)
 
 
@@ -168,12 +169,21 @@ def expected_sha512_call(salt: str) -> tuple[int, str]:
     return rounds, remainder.partition("$")[0]
 
 
-def expected_secret(word: str | bytes) -> bytes | None:
-    """The bytes the hash must see, where the password defines them."""
+def expected_secret(word: str | bytes) -> str | bytes | None:
+    """What the hash must be given, where the password defines it.
+
+    passlib measures a str in characters, so a password with a UTF-8
+    form must reach it as that str: UTF-8 bytes as their decoded str.
+    Bytes that are not UTF-8 go as given.
+    """
     if isinstance(word, bytes):
-        return word
+        try:
+            return word.decode("utf-8")
+        except UnicodeDecodeError:
+            return word
     try:
-        return word.encode("utf-8")
+        _ = word.encode("utf-8")
+        return word
     except UnicodeEncodeError:
         # A lone surrogate has no UTF-8 form; any deterministic secret
         # will do, so only "does not raise" and determinism are checked.
@@ -216,8 +226,10 @@ def verify_crypt(
     if salt_value != want_salt:
         raise AssertionError("hash used a salt the salt string does not name")
     want_secret = expected_secret(word)
-    if want_secret is not None and secret != want_secret:
-        raise AssertionError("hash was not given the password's bytes")
+    if want_secret is not None and (
+        type(secret) is not type(want_secret) or secret != want_secret
+    ):
+        raise AssertionError("hash was not given the password as it should be")
     if result != stub_hash(want_rounds, want_salt, secret):
         raise AssertionError("crypt() did not return the hash unchanged")
     if crypt_fn(word, salt) != result:
@@ -264,6 +276,12 @@ SEED_CASES: tuple[tuple[str | bytes, str], ...] = (
     (b"pw", "$6$abc"),
     (b"p\xc3\xa4ss", "$6$abc"),
     (b"pw", "xx"),
+    # Raised UnicodeDecodeError / UnicodeEncodeError before #229's fix.
+    (b"\xff", "$6$abc"),
+    (b"\xff", "xx"),
+    (b"\xed\xb2\x80", "$6$abc"),
+    ("\udcff", "$6$abc"),
+    ("p\udc80w", "xx"),
     ("x" * 4096, "$6$rounds=6000$" + "s" * 4096),
 )
 SEEDS: tuple[bytes, ...] = tuple(encode_input(w, s) for w, s in SEED_CASES)
