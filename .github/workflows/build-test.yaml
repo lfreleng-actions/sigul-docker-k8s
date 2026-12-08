@@ -1873,6 +1873,14 @@ jobs:
           # and without a large file, to check what each reports.
           python3 test/test_k8s_pki_diagnostics.py
 
+      - name: 'Replay the fuzz seeds'
+        shell: bash
+        run: |
+          # The fuzz harnesses' seeds and oracle controls (#229), run
+          # without Atheris; the organisation's daily fuzz job fuzzes
+          # them.
+          python3 test/test_fuzz_replay.py
+
       - name: 'Download Sigul Client image artifact'
         # yamllint disable-line rule:line-length
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
